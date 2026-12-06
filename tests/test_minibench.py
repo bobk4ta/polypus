@@ -135,6 +135,8 @@ class FakeBot:
         self.run_guards = guards
         self.ensemble_models = [providers.AZURE_GPT5_MINI]
         self.draft_counts: dict = {}
+        self.draft_providers: dict = {}
+        self.draft_failures: dict = {}
         self.critique_log: list = []
         self.minibench_target = None
         self.minibench_project = None
@@ -432,11 +434,12 @@ class OneForecastTest(unittest.TestCase):
         self.assertEqual(minibench._parse_time("2026-12-01T12:00:00Z"), NOW)
         self.assertIsNone(minibench._parse_time(None))
 
-    def test_a_group_post_counts_once_and_never_after_any_forecast(self) -> None:
+    def test_a_group_post_is_never_selected(self) -> None:
+        # Step 29: forecasting-tools fetches single-question posts only (a group raised ValueError on every run).
         group = {"id": 9, "projects": {"default_project": MB_PROJECT}, "group_of_questions": {"questions": [
             post_json(9, close_in_min=60)["question"], {**post_json(9, close_in_min=90)["question"], "id": 2}]}}
         todo = minibench.to_forecast(minibench.open_questions([group], NOW), NOW)
-        self.assertEqual([q.post_id for q in todo], [9])
+        self.assertEqual(todo, [])
         group["group_of_questions"]["questions"][1] = post_json(9, close_in_min=90, forecast_at=NOW)["question"]
         self.assertEqual(minibench.to_forecast(minibench.open_questions([group], NOW), NOW), [])
 
@@ -467,7 +470,9 @@ class OneForecastTest(unittest.TestCase):
 
     def test_a_failed_question_is_not_retried_in_the_same_run_but_later(self) -> None:
         world = FakeWorld([post_json(1)])
-        world.bot_outcomes[1] = main.EnsembleTooSmall("x", page_url="u", failures=[])
+        # A draft that answered with an error (step 29: one whose share ran out is postponed instead).
+        world.bot_outcomes[1] = main.EnsembleTooSmall(
+            "x", page_url="u", failures=[("azure/gpt-5-mini", providers.ProviderHttpError("azure", 500, "x"))])
         stats, _, bot, _ = run(world)
         self.assertEqual(bot.forecast_calls, [1])
         self.assertEqual(stats.failed, {"EnsembleTooSmall": 1})
@@ -626,15 +631,18 @@ class QuotaTest(unittest.TestCase):
                 if quota.free_per_day is None or name.startswith("groq"):
                     continue
                 self.assertLessEqual(share + quota.per_day + reserve_requests[name], quota.free_per_day)
-        # Groq: tokens a day (200K): Cup 12 + MiniBench 8 requests at 7,500 tokens, the reserve 42,500.
+        # Groq: tokens a day (200K): the Cup's 12 requests at 7,500 tokens, MiniBench's token share, a margin
+        # of one request, the reserve 42,500. (Step 29: MiniBench's share is in tokens.)
         groq = providers.MODELS[providers.GROQ_QWEN]
         per_request = groq.max_input_tokens + groq.max_output_tokens
-        self.assertLessEqual((providers.QUOTAS["groq-qwen3.8-27b"].per_day + minibench.SHARES["groq-qwen3.8-27b"])
-                             * per_request + 42_500, 200_000)
+        self.assertEqual(per_request, minibench.GROQ_TOKENS_PER_DRAFT_WORST)
+        self.assertLessEqual(providers.QUOTAS["groq-qwen3.8-27b"].per_day * per_request + minibench.GROQ_TOKENS_PER_DAY
+                             + per_request + 42_500, 200_000)
+        self.assertLessEqual(providers.QUOTAS["groq-qwen3.8-27b"].per_day + minibench.SHARES["groq-qwen3.8-27b"], 1000)
         # Exa and Tavily, with the Cup's caps read from its workflow and the reserve.
         caps = cup_caps
-        reserve_exa = 59
-        self.assertLessEqual(31 * (caps["MAX_EXA_SEARCHES_PER_RUN"] + reserve_exa + minibench.EXA_SEARCHES_PER_DAY), 2500)
+        reserve_exa = 0
+        self.assertLessEqual(31 * (caps["MAX_EXA_SEARCHES_PER_RUN"] + reserve_exa) + minibench.EXA_SEARCHES_PER_MONTH, 2500)
         self.assertLessEqual(minibench.TAVILY_SEARCHES_PER_MONTH + 31 * (caps["MAX_TAVILY_SEARCHES_PER_RUN"] + 8) + 20, 1000)
         self.assertEqual((minibench.AZURE_USD_PER_RUN, minibench.AZURE_USD_PER_DAY), (0.15, 0.50))
 
@@ -679,9 +687,9 @@ class QuotaTest(unittest.TestCase):
         guards = make_guards()
         usage = minibench.stateless_usage([NOW - timedelta(hours=1)] * 5, NOW)
         searches = minibench.SearchLedger(None)
-        searches.exa = {"2026-12-01": 12}
+        searches.exa_months = {"2026-12": 2240}
         main.configure_minibench_quotas(guards, usage, searches, NOW)
-        self.assertEqual(guards.max_exa_searches, 2)  # 14 - max(12, 10)
+        self.assertEqual(guards.max_exa_searches, 10)  # 2,250 a month - max(2,240, 10)
         self.assertEqual(guards.max_tavily_searches, 45)  # min(run cap 45, 450 - 15)
         self.assertEqual(guards.providers.day_floors["gemini-3.6-flash"], 5)
         self.assertEqual(guards.providers.azure_usd_cap, 0.15)

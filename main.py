@@ -9,7 +9,7 @@ import sys
 from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 from dataclasses import dataclass, field
-from typing import Any, Literal, NamedTuple
+from typing import Any, Iterable, Literal, NamedTuple
 
 import dotenv
 from pydantic import BaseModel, Field
@@ -1192,6 +1192,11 @@ class polypus(ForecastBot):  # noqa: N801
         self._critiques: dict[str, CritiqueRecord] = {}
         # Per question page URL: how many drafts answered (kept; the comment header pops _ensemble_results).
         self.draft_counts: dict[str, int] = {}
+        # Step 29, MiniBench's safe log: per question page URL, drafts that answered / failed by provider
+        # (provider names and counts only), and how many draft models were planned for it.
+        self.draft_providers: dict[str, dict[str, int]] = {}
+        self.draft_failures: dict[str, dict[str, int]] = {}
+        self._planned_drafts: dict[str, int] = {}
         self._vote_weights: dict[str, list[int]] = {}
         # Every question's record, in order, for the job summary.
         self.critique_log: list[CritiqueRecord] = []
@@ -1235,7 +1240,38 @@ class polypus(ForecastBot):  # noqa: N801
                 )
         return await super()._run_individual_question(question)
 
+    async def _handle_errors_in__run_individual_question(
+        self,
+        all_predictions: list[Any],
+        research_errors: list[str],
+        all_errors: list[str],
+        exception_group: Any,
+    ) -> None:
+        # Step 29: forecasting-tools refuses fewer than expected_total_predictions x
+        # required_successful_predictions (2 of the 6 draft models) with a plain ValueError,
+        # after the drafts were paid for. On MiniBench one draft is enough (_draft_shortfall
+        # decides; it raised already if none answered), so that check is skipped there only.
+        if self.minibench_target is not None and all_predictions:
+            return
+        await super()._handle_errors_in__run_individual_question(
+            all_predictions, research_errors, all_errors, exception_group
+        )
+
     ##################################### ENSEMBLE #####################################
+
+    def _draft_models_for(self, question: MetaculusQuestion) -> list[str]:
+        """The draft models for this question: all of them, or on MiniBench the share-aware plan (step 29)."""
+        if self.minibench_target is None or self.run_guards is None:
+            return list(self.ensemble_models)
+        registry = self.run_guards.providers
+        candidates = [
+            (model, providers.provider_of(registry_name(model)), providers.MODELS[registry_name(model)].quota)
+            for model in self.ensemble_models
+            if registry.unavailable_reason(registry_name(model)) is None
+        ]
+        planned = minibench.plan_drafts(candidates, minibench_room(registry))
+        self._planned_drafts[question.page_url] = len(planned)
+        return planned
 
     async def _research_and_make_predictions(
         self, question: MetaculusQuestion
@@ -1260,24 +1296,27 @@ class polypus(ForecastBot):  # noqa: N801
                 summary_report if self.use_research_summary_to_forecast else research
             )
         self._compact_briefs[question.page_url] = self._compact_brief(question, research, summary_report)
+        draft_models = self._draft_models_for(question)
         outcomes = await asyncio.gather(
             *(
                 self._forecast_with_model(model, question, research_to_use)
-                for model in self.ensemble_models
+                for model in draft_models
             ),
             return_exceptions=True,
         )
         try:
-            succeeded, failed = split_ensemble_outcomes(self.ensemble_models, outcomes)
+            succeeded, failed = split_ensemble_outcomes(draft_models, outcomes)
             self._ensemble_results[question.page_url] = (succeeded, failed)
             self.draft_counts[question.page_url] = len(succeeded)  # MiniBench's run summary (counts only)
+            self.draft_providers[question.page_url] = provider_counts(model for model, _ in succeeded)
+            self.draft_failures[question.page_url] = provider_counts(model for model, _ in failed)
             errors = [f"{model_label(m)}: {e.__class__.__name__}: {e}" for m, e in failed]
             if errors:
                 logger.warning(f"Ensemble models failed for {question.page_url}: {errors}")
             shortfall = self._draft_shortfall([model for model, _ in succeeded])
             if shortfall is not None:
                 raise EnsembleTooSmall(
-                    f"Only {len(succeeded)} of {len(self.ensemble_models)} models forecast "
+                    f"Only {len(succeeded)} of {len(draft_models)} models forecast "
                     f"({shortfall}); not posting. Errors: {errors}",
                     page_url=question.page_url,
                     failures=failed,
@@ -1418,6 +1457,8 @@ class polypus(ForecastBot):  # noqa: N801
                 record.notes.append("too few LLM calls left in this run for the critic")
                 break
             reason = registry.unavailable_reason(llm.model, tokens)
+            if reason is None and self.minibench_target is not None:
+                reason = minibench_azure_critic_refusal(registry, llm.model, tokens)
             if reason is not None:
                 record.notes.append(f"{label} not called ({reason})")
                 continue
@@ -1738,13 +1779,15 @@ class polypus(ForecastBot):  # noqa: N801
         report_type = DataOrganizer.get_report_type_for_question_type(type(question))
         succeeded, failed = self._ensemble_results.pop(question.page_url, ([], []))
         record = self._critiques.pop(question.page_url, None)
+        # MiniBench (step 29) asks only the models of its plan; elsewhere every draft model.
+        asked = self._planned_drafts.pop(question.page_url, len(self.ensemble_models))
         if record is not None and record.critic:
             ensemble = (
-                f"*Ensemble*: {len(succeeded)} of {len(self.ensemble_models)} models answered; posted: "
+                f"*Ensemble*: {len(succeeded)} of {asked} models answered; posted: "
                 "median of the surviving drafts with the critic as one vote (first drafts listed here)"
             )
         else:
-            ensemble = f"*Ensemble*: median of {len(succeeded)} of {len(self.ensemble_models)} models"
+            ensemble = f"*Ensemble*: median of {len(succeeded)} of {asked} models"
         lines = [f"Bot version: {BOT_VERSION}", "", ensemble]
         for model, prediction in succeeded:
             readable = report_type.make_readable_prediction(prediction.prediction_value)
@@ -3011,6 +3054,45 @@ def _error_type(error: BaseException) -> str:
     return (leaves[0] if leaves else error).__class__.__name__
 
 
+def _error_where(error: BaseException) -> str:
+    """
+    Step 29: the function that raised the innermost error (its qualified name, e.g.
+    ForecastBot._handle_errors_in__run_individual_question): code, not content, so MiniBench
+    logs it next to the error type. Characters outside a log word become "_".
+    """
+    leaves = _leaf_exceptions(error) if isinstance(error, BaseException) else []
+    tb = (leaves[0] if leaves else error).__traceback__
+    name = ""
+    while tb is not None:
+        code = tb.tb_frame.f_code
+        name = getattr(code, "co_qualname", code.co_name)
+        tb = tb.tb_next
+    name = re.sub(r"[^A-Za-z0-9_.]", "_", name.replace("<locals>.", ""))
+    return name[-64:].lstrip("._") or "unknown"  # the end is the specific part
+
+
+def provider_counts(models: Iterable[str]) -> dict[str, int]:
+    """Draft models -> {provider: count} (names and counts only, for MiniBench's log)."""
+    counts: dict[str, int] = {}
+    for model in models:
+        provider = providers.provider_of(registry_name(model)) or "other"
+        counts[provider] = counts.get(provider, 0) + 1
+    return counts
+
+
+def only_share_shortfalls(error: BaseException) -> bool:
+    """
+    A question that got no draft only because the shares or caps ran out: no model could be
+    planned, or every planned one refused before a request (ProviderUnavailable). Postponed,
+    not failed (step 29).
+    """
+    leaves = _leaf_exceptions(error) if isinstance(error, BaseException) else []
+    leaf = leaves[0] if leaves else error
+    return isinstance(leaf, EnsembleTooSmall) and all(
+        isinstance(e, providers.ProviderUnavailable) for _, e in leaf.failures
+    )
+
+
 def _metaculus_get(client: MetaculusClient, path: str, params: dict[str, Any] | None = None) -> Any:
     import requests
 
@@ -3168,8 +3250,8 @@ def post_pending_comments(
             stats.comments_pending.append(post_id)
 
 
-def minibench_usage(client: MetaculusClient, me: int, now: datetime, max_pages: int = 3) -> minibench.Usage:
-    """Stateless: what MiniBench used today / this month, from this bot's MiniBench forecasts."""
+def minibench_forecasts(client: MetaculusClient, me: int, now: datetime, max_pages: int = 3) -> list[tuple[int, datetime]]:
+    """(post id, time) of this bot's MiniBench forecasts of this month and of every provider day now."""
     posts: list[dict] = []
     for _ in range(max_pages):
         data = _metaculus_get(
@@ -3188,25 +3270,118 @@ def minibench_usage(client: MetaculusClient, me: int, now: datetime, max_pages: 
         posts += results
         if not results or not data.get("next"):
             break
-    return minibench.stateless_usage(minibench.my_minibench_forecast_times(posts), now)
+    return minibench.my_minibench_forecasts(posts)
+
+
+def minibench_usage(client: MetaculusClient, me: int, now: datetime, max_pages: int = 3) -> minibench.Usage:
+    """Stateless: what MiniBench used today / this month, from this bot's MiniBench forecasts."""
+    return minibench.stateless_usage([when for _, when in minibench_forecasts(client, me, now, max_pages)], now)
+
+
+GROQ_QUOTA = "groq-qwen3.8-27b"
+
+
+def count_minibench_usage(
+    registry: providers.ProviderRegistry,
+    searches: minibench.SearchLedger,
+    forecasts: list[tuple[int, datetime]],
+    now: datetime,
+) -> minibench.Counted:
+    """
+    Step 29: what MiniBench used, from its ledger's actual counts for the forecasts the ledger
+    knows, plus the stateless overestimate for the forecasts it does not (minibench.count_usage).
+    """
+    ledger = registry.ledger
+    # A ledger without a record of forecasts (none, or one written before step 29): step 26's rule.
+    has_record = ledger.track_minibench and ledger.has_forecast_record
+    return minibench.count_usage(
+        forecasts, now,
+        known_posts=ledger.known_forecasts() if has_record else None,
+        ledger_requests={name: ledger.day_count(quota) for name, quota in providers.QUOTAS.items()},
+        ledger_groq_tokens=ledger.day_tokens(providers.QUOTAS[GROQ_QUOTA]),
+        ledger_azure_usd=ledger.day_usd("azure"),
+        ledger_exa_month=searches.exa_month(now),
+        ledger_tavily_month=searches.tavily_month(now),
+        searches_known=searches.loaded,
+    )
 
 
 def configure_minibench_quotas(
-    guards: RunGuards, usage: minibench.Usage, searches: minibench.SearchLedger, now: datetime
+    guards: RunGuards, usage: minibench.Usage | minibench.Counted, searches: minibench.SearchLedger, now: datetime
 ) -> None:
-    """MiniBench's shares per provider day; what it used counted from its forecasts and its ledger."""
+    """
+    MiniBench's shares per provider day; what it used so far as floors. With a Counted (step 29)
+    the floors are already reconciled with the ledger; a Usage (stateless only) is combined with
+    the search ledger the step-26 way.
+    """
     registry = guards.providers
     registry.day_caps = dict(minibench.SHARES)
     registry.day_floors = dict(usage.requests)
+    registry.day_token_caps = {GROQ_QUOTA: minibench.GROQ_TOKENS_PER_DAY}
+    registry.day_token_floors = {GROQ_QUOTA: usage.groq_tokens}
     registry.azure_usd_day_cap = minibench.AZURE_USD_PER_DAY
     registry.azure_usd_day_floor = usage.azure_usd
     registry.azure_usd_cap = min(registry.azure_usd_cap, minibench.AZURE_USD_PER_RUN)
-    exa_used = max(searches.exa_today(now), usage.exa_today)
-    tavily_used = max(searches.tavily_month(now), usage.tavily_month)
-    guards.max_exa_searches = max(0, min(guards.max_exa_searches, minibench.EXA_SEARCHES_PER_DAY - exa_used))
+    if isinstance(usage, minibench.Counted):
+        exa_used, tavily_used = usage.exa_month, usage.tavily_month
+    else:
+        exa_used = max(searches.exa_month(now), usage.exa_month)
+        tavily_used = max(searches.tavily_month(now), usage.tavily_month)
+    guards.max_exa_searches = max(0, min(guards.max_exa_searches, minibench.EXA_SEARCHES_PER_MONTH - exa_used))
     guards.max_tavily_searches = max(
         0, min(guards.max_tavily_searches, minibench.TAVILY_SEARCHES_PER_MONTH - tavily_used)
     )
+
+
+def minibench_room(registry: providers.ProviderRegistry) -> dict[str, float]:
+    """How many more drafts each quota's MiniBench share allows (step 29; for minibench.plan_drafts)."""
+    room: dict[str, float] = {}
+    for name, quota in providers.QUOTAS.items():
+        if quota.provider == "azure":
+            usd = registry.azure_usd_cap - registry.azure_usd
+            if registry.azure_usd_day_cap is not None:
+                usd = min(usd, registry.azure_usd_day_cap - registry.azure_day_usd())
+            room[name] = max(0.0, usd) / minibench.AZURE_USD_PER_DRAFT
+            continue
+        left = min(registry.day_cap(quota) - registry.day_used(quota), registry.per_run[name] - registry.calls[name])
+        if name in registry.day_token_caps:
+            tokens = registry.day_token_caps[name] - registry.day_tokens_used(quota)
+            left = min(left, tokens // minibench.GROQ_TOKENS_PER_DRAFT_WORST)
+        room[name] = float(max(0, left))
+    return room
+
+
+def minibench_azure_critic_refusal(registry: providers.ProviderRegistry, model: str, tokens: int) -> str | None:
+    """MiniBench: Azure as the critic only while its day keeps AZURE_DRAFT_RESERVE_USD for drafts (step 29)."""
+    if providers.provider_of(model) != "azure" or registry.azure_usd_day_cap is None:
+        return None
+    worst = providers.azure_cost(max(tokens, 1), providers.MODELS[model].max_output_tokens)
+    if registry.azure_day_usd() + worst + minibench.AZURE_DRAFT_RESERVE_USD > registry.azure_usd_day_cap:
+        return f"Azure's day is kept for drafts (${minibench.AZURE_DRAFT_RESERVE_USD:.2f} reserve)"
+    return None
+
+
+def minibench_shares(registry: providers.ProviderRegistry, guards: RunGuards,
+                     counted: minibench.Counted) -> tuple[dict[str, float], dict[str, float]]:
+    """(used, left) per share, for MiniBench's log: quota names, counts, tokens and dollars only."""
+    used: dict[str, float] = {}
+    left: dict[str, float] = {}
+    for name, quota in providers.QUOTAS.items():
+        if quota.provider == "azure":
+            continue
+        used[name] = registry.day_used(quota)
+        left[name] = max(0, registry.day_cap(quota) - registry.day_used(quota))
+    groq = providers.QUOTAS[GROQ_QUOTA]
+    used["groq-tokens"] = registry.day_tokens_used(groq)
+    left["groq-tokens"] = max(0, registry.day_token_caps.get(GROQ_QUOTA, 0) - registry.day_tokens_used(groq))
+    used["azure-usd"] = round(registry.azure_day_usd(), 4)
+    left["azure-usd"] = round(max(0.0, (registry.azure_usd_day_cap or 0.0) - registry.azure_day_usd()), 4)
+    # The month's searches: counted at the run's start plus this run's (the run cap is not the share).
+    used["exa-month"] = counted.exa_month + guards.exa_searches
+    left["exa-month"] = max(0, minibench.EXA_SEARCHES_PER_MONTH - used["exa-month"])
+    used["tavily-month"] = counted.tavily_month + guards.tavily_searches
+    left["tavily-month"] = max(0, minibench.TAVILY_SEARCHES_PER_MONTH - used["tavily-month"])
+    return used, left
 
 
 def minibench_draft_model_left(bot: polypus) -> bool:
@@ -3264,10 +3439,19 @@ async def run_minibench(
 
     me = int(_metaculus_get(client, "/users/me")["id"])
     post_pending_comments(client, guards, me, pending, stats, log, sleep=sleep)
-    usage = minibench_usage(client, me, now())
-    configure_minibench_quotas(guards, usage, searches, now())
+    start = now()
+    forecasts = minibench_forecasts(client, me, start)
+    usage = minibench.stateless_usage([when for _, when in forecasts], start)
+    counted = count_minibench_usage(guards.providers, searches, forecasts, start)
+    configure_minibench_quotas(guards, counted, searches, start)
+    # Step 29: is the ledger carried over from the last run (Actions cache)? known/unknown: this
+    # bot's MiniBench forecasts that it has / has not counted (unknown ones: stateless count).
+    log("ledger", found=guards.providers.ledger.loaded, searches_found=searches.loaded, mode=counted.mode,
+        known=counted.known, unknown=counted.unknown)
     log("quotas", forecasts_today_utc=usage.forecasts_today_utc, exa_left=guards.max_exa_searches,
         tavily_left=guards.max_tavily_searches, azure_usd_today=round(guards.providers.azure_day_usd(), 4))
+    used, left = minibench_shares(guards.providers, guards, counted)
+    log("shares-start", used=used, left=left)
 
     tried: set[int] = set()
     while True:
@@ -3349,12 +3533,25 @@ async def run_minibench(
             if error == "MiniBenchAlreadyForecast":
                 log("question-skipped", post=pick.post_id, why="already-forecast")
                 continue
+            if only_share_shortfalls(e):
+                # Every planned model's share ran out before it was asked: no draft, nothing posted.
+                stats.postpone("no-draft-model-left", [pick.post_id])
+                log("question-postponed", post=pick.post_id, why="no-draft-model-left",
+                    minutes=round((clock() - q_started) / 60, 2))
+                continue
             stats.fail(error, pick.post_id)
-            log("question-failed", post=pick.post_id, error=error, minutes=round((clock() - q_started) / 60, 2))
+            log("question-failed", post=pick.post_id, error=error, where=_error_where(e),
+                minutes=round((clock() - q_started) / 60, 2))
             continue
         finally:
             searches.add(now(), guards.exa_searches - exa_before, guards.tavily_searches - tavily_before)
+        # The ledger now holds this forecast's calls: later runs count it by them, not statelessly.
+        guards.providers.ledger.add_forecast(pick.post_id, now())
         drafts = bot.draft_counts.get(question.page_url, 0)
+        by_provider = bot.draft_providers.get(question.page_url, {})
+        failed_by_provider = bot.draft_failures.get(question.page_url, {})
+        for provider, count in by_provider.items():
+            stats.drafts_by_provider[provider] = stats.drafts_by_provider.get(provider, 0) + count
         stats.drafts_per_forecast[drafts] = stats.drafts_per_forecast.get(drafts, 0) + 1
         record = next((r for r in reversed(bot.critique_log) if r.page_url == question.page_url), None)
         stats.critic_used += int(bool(record is not None and record.critic))
@@ -3363,7 +3560,8 @@ async def run_minibench(
             stats.comments_posted += 1
         else:
             stats.comments_pending.append(pick.post_id)
-        log("question-done", post=pick.post_id, drafts=drafts, comment=published,
+        log("question-done", post=pick.post_id, drafts=drafts, by_provider=by_provider,
+            failed_by_provider=failed_by_provider, comment=published,
             minutes=round((clock() - q_started) / 60, 2))
 
     stats.azure_usd = guards.providers.azure_usd
@@ -3371,6 +3569,8 @@ async def run_minibench(
     stats.market_requests = guards.market_requests
     stats.llm_calls, stats.metaculus_requests = guards.llm_calls, guards.metaculus_requests
     stats.minutes = (clock() - started) / 60
+    used, left = minibench_shares(guards.providers, guards, counted)
+    log("shares-end", used=used, left=left)
     log("run-end", stopped=stats.stopped or "nothing-left", forecast=len(stats.forecast_now),
         failed=stats.failed, postponed=len(stats.postponed), pending_comments=len(stats.comments_pending))
     return stats
@@ -3493,8 +3693,10 @@ if __name__ == "__main__":
         providers=providers.ProviderRegistry(
             ledger=providers.ProviderLedger(
                 os.getenv("PROVIDER_LEDGER_FILE", ".provider_usage.json"),
-                # MiniBench's own ledger (its own file and cache key) also counts Azure dollars per day.
+                # MiniBench's own ledger (its own file and cache key) also counts Azure dollars per day,
+                # Groq tokens per day and the forecasts it has counted (step 29).
                 track_day_usd=run_mode == "minibench",
+                track_minibench=run_mode == "minibench",
             )
         ),
         max_exa_searches=int(os.getenv("MAX_EXA_SEARCHES_PER_RUN", "4")),

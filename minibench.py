@@ -144,9 +144,18 @@ SHARES: dict[str, int] = {
     "gemini-3.5-flash-lite": 175,  # 500 - Cup 80 - reserve 200 - margin 45
     "gemini-3.1-flash-lite": 240,  # 500 - Cup 40 - reserve 200 - margin 20
     "openrouter": 12,  # 50 (whole account) - Cup 35 - margin 3 (failed requests count)
-    "groq-qwen3.8-27b": 8,  # tokens: 200K/day - Cup 12 x 7,500 - reserve 42,500 - 8 x 7,500 = 7,500 left
+    # Step 29: Groq's share is in tokens (GROQ_TOKENS_PER_DAY); this request count is only a backstop.
+    "groq-qwen3.8-27b": 60,
     "azure-gpt-5-mini": 60,  # requests; the dollars below are what binds
 }
+# Groq qwen3.8-27b, free: 30 requests and 8,000 tokens a minute, 1,000 requests and 200,000 tokens
+# a day (console.groq.com/docs/rate-limits, read 2026-12-06): the tokens a day bind long before the
+# 1,000 requests. 200,000 - Cup 12 x 7,500 (its day cap at the worst case) - reserve 42,500
+# - margin 7,500 = 60,000. Counted from the tokens Groq reports; a call is sent only if its worst
+# case (estimated prompt + 3,200 output tokens) still fits. Pacing stays one request a minute
+# (8,000 tokens a minute, a request up to 7,500).
+GROQ_TOKENS_PER_DAY = 60_000
+GROQ_TOKENS_PER_DRAFT_WORST = 7_500
 # The day each quota resets in: Gemini at midnight Pacific (10:00 Sofia most of the year, so
 # a MiniBench run from then until the next morning shares a quota day with the 09:07 Cup
 # run), OpenRouter at 00:00 UTC (its API's "current UTC day"), Groq replenishes continuously
@@ -162,9 +171,10 @@ QUOTA_ZONES: dict[str, ZoneInfo] = {
 }
 AZURE_USD_PER_RUN = 0.15
 AZURE_USD_PER_DAY = 0.50
-# Exa: $10 a month = 2,500 lite searches; the daily caps must fit together in a 31-day
-# month: 31 x (Cup 6 + reserve 59 + MiniBench 14) = 2,449.
-EXA_SEARCHES_PER_DAY = 14
+# Exa: $10 a month = 2,500 lite searches. Step 29: the local pass is over (its allowance is 0 until
+# a new pass is decided), so MiniBench gets a monthly share: 2,500 - Cup 31 x 6 - 64 (Test Bot runs,
+# margin) = 2,250. Monthly rather than daily, because a round's first day has about 40 questions.
+EXA_SEARCHES_PER_MONTH = 2_250
 # Tavily: 1,000 credits a month (reset on the 1st): Cup 9 x 31 + reserve 8 x 31 = 527, and
 # about 20 for Test Bot runs; MiniBench gets 450.
 TAVILY_SEARCHES_PER_MONTH = 450
@@ -186,6 +196,48 @@ PER_FORECAST: dict[str, int] = {
 AZURE_USD_PER_FORECAST = 0.008
 EXA_PER_FORECAST = 2
 TAVILY_PER_FORECAST = 3
+GROQ_TOKENS_PER_FORECAST = GROQ_TOKENS_PER_DRAFT_WORST
+
+# ---------------------------------------------------------------- drafts per question (step 29)
+
+# A question gets at most this many drafts. The free shares cannot give every question of a
+# round's first day (about 40) four drafts, so a question takes no more than it needs and the
+# shares reach as many questions as possible. Models are chosen one per provider first, the
+# provider with the most room in its share first, then a second model of a provider with room.
+DRAFT_TARGET = 4
+# What one draft is taken to cost when the room in a share is counted.
+AZURE_USD_PER_DRAFT = 0.006  # measured: 3 Cup drafts $0.0168 (2026-12-06)
+# The Azure critic (the fallback when Gemini 3.8 Flash's share is used) runs only if this much of
+# Azure's day stays free for drafts after its worst case: drafts come first.
+AZURE_DRAFT_RESERVE_USD = 0.10
+
+
+def plan_drafts(candidates: Iterable[tuple[str, str, str]], room: Mapping[str, float],
+                target: int = DRAFT_TARGET) -> list[str]:
+    """
+    The draft models for one question: `candidates` are (model, provider, quota) of the models
+    that can be called now, in the bot's order; `room` is how many more drafts each quota's share
+    allows today. At most `target`, one per provider first, most room first; then more models of
+    a provider while their quota has room. Ties keep the bot's order.
+    """
+    left = {quota: float(value) for quota, value in room.items()}
+    pool = [(i, model, provider, quota) for i, (model, provider, quota) in enumerate(candidates)]
+    chosen: list[tuple[int, str]] = []
+    providers_used: set[str] = set()
+    for one_per_provider in (True, False):
+        while len(chosen) < target:
+            options = [
+                (left.get(quota, 0.0), -i, model, provider, quota) for i, model, provider, quota in pool
+                if left.get(quota, 0.0) >= 1 and model not in {m for _, m in chosen}
+                and (not one_per_provider or provider not in providers_used)
+            ]
+            if not options:
+                break
+            _, neg_i, model, provider, quota = max(options)
+            chosen.append((-neg_i, model))
+            providers_used.add(provider)
+            left[quota] -= 1
+    return [model for _, model in sorted(chosen)]
 
 
 def is_minibench_project(project: Mapping[str, Any] | None) -> bool:
@@ -225,7 +277,12 @@ def forecast_state_known(question: Mapping[str, Any]) -> bool:
 
 def my_minibench_forecast_times(posts: Iterable[Mapping[str, Any]]) -> list[datetime]:
     """When this bot forecast on MiniBench questions (any round), from a posts listing."""
-    times = []
+    return [when for _, when in my_minibench_forecasts(posts)]
+
+
+def my_minibench_forecasts(posts: Iterable[Mapping[str, Any]]) -> list[tuple[int, datetime]]:
+    """(post id, time) of each of this bot's forecasts on MiniBench questions (any round)."""
+    found = []
     for post in posts:
         if not is_minibench_project((post.get("projects") or {}).get("default_project")):
             continue
@@ -233,8 +290,8 @@ def my_minibench_forecast_times(posts: Iterable[Mapping[str, Any]]) -> list[date
             for entry in forecast_entries(question):
                 when = _parse_time(entry.get("start_time"))
                 if when is not None:
-                    times.append(when)
-    return times
+                    found.append((int(post["id"]), when))
+    return found
 
 
 @dataclass
@@ -246,6 +303,8 @@ class Usage:
     exa_today: int
     tavily_month: int
     forecasts_today_utc: int
+    exa_month: int = 0
+    groq_tokens: int = 0
 
 
 def stateless_usage(times: Iterable[datetime], now: datetime) -> Usage:
@@ -261,12 +320,72 @@ def stateless_usage(times: Iterable[datetime], now: datetime) -> Usage:
     utc_today = sum(1 for t in times if same_day(t, ZoneInfo("UTC")))
     month = now.astimezone(timezone.utc).strftime("%Y-%m")
     this_month = sum(1 for t in times if t.astimezone(timezone.utc).strftime("%Y-%m") == month)
+    groq_zone = QUOTA_ZONES["groq-qwen3.8-27b"]
     return Usage(
         requests=requests,
         azure_usd=round(AZURE_USD_PER_FORECAST * utc_today, 6),
         exa_today=EXA_PER_FORECAST * utc_today,
         tavily_month=TAVILY_PER_FORECAST * this_month,
         forecasts_today_utc=utc_today,
+        exa_month=EXA_PER_FORECAST * this_month,
+        groq_tokens=GROQ_TOKENS_PER_FORECAST * sum(1 for t in times if same_day(t, groq_zone)),
+    )
+
+
+@dataclass
+class Counted:
+    """
+    What MiniBench used, per counter, for the run's start: the ledger's actual counts for the
+    forecasts it knows, plus the stateless overestimate for each forecast it does not know
+    (a lost or older ledger). With no record of forecasts at all (no ledger, or one from before
+    step 29), the larger of the ledger and the stateless count of every forecast (step 26's rule).
+    """
+
+    requests: dict[str, int]
+    groq_tokens: int
+    azure_usd: float
+    exa_month: int
+    tavily_month: int
+    known: int
+    unknown: int
+    mode: str  # "ledger" or "stateless"
+
+
+def count_usage(
+    forecasts: Iterable[tuple[int, datetime]],
+    now: datetime,
+    known_posts: Iterable[int] | None,
+    ledger_requests: Mapping[str, int],
+    ledger_groq_tokens: int,
+    ledger_azure_usd: float,
+    ledger_exa_month: int,
+    ledger_tavily_month: int,
+    searches_known: bool = True,
+) -> Counted:
+    """`known_posts` None: the ledger keeps no record of forecasts (fallback). See Counted."""
+    forecasts = list(forecasts)
+    every = stateless_usage([when for _, when in forecasts], now)
+    if known_posts is None:
+        return Counted(
+            requests={q: max(int(ledger_requests.get(q, 0)), every.requests[q]) for q in every.requests},
+            groq_tokens=max(int(ledger_groq_tokens), every.groq_tokens),
+            azure_usd=round(max(float(ledger_azure_usd), every.azure_usd), 6),
+            exa_month=max(int(ledger_exa_month), every.exa_month),
+            tavily_month=max(int(ledger_tavily_month), every.tavily_month),
+            known=0, unknown=len(forecasts), mode="stateless",
+        )
+    known = set(known_posts)
+    unknown = stateless_usage([when for post, when in forecasts if post not in known], now)
+    searches_unknown = unknown if searches_known else every
+    return Counted(
+        requests={q: int(ledger_requests.get(q, 0)) + unknown.requests[q] for q in unknown.requests},
+        groq_tokens=int(ledger_groq_tokens) + unknown.groq_tokens,
+        azure_usd=round(float(ledger_azure_usd) + unknown.azure_usd, 6),
+        exa_month=int(ledger_exa_month) + searches_unknown.exa_month,
+        tavily_month=int(ledger_tavily_month) + searches_unknown.tavily_month,
+        known=sum(1 for post, _ in forecasts if post in known),
+        unknown=sum(1 for post, _ in forecasts if post not in known),
+        mode="ledger",
     )
 
 
@@ -287,6 +406,7 @@ class OpenQuestion:
     close_time: datetime
     forecast: bool
     known: bool = True  # False: the listing did not say whether this bot forecast it (never selected)
+    single: bool = True  # False: one question of a group post, which the bot cannot forecast (never selected)
 
 
 def open_questions(posts: Iterable[Mapping[str, Any]], now: datetime) -> list[OpenQuestion]:
@@ -306,6 +426,7 @@ def open_questions(posts: Iterable[Mapping[str, Any]], now: datetime) -> list[Op
                     close_time=close,
                     forecast=has_my_forecast(question),
                     known=forecast_state_known(question),
+                    single=bool(post.get("question")),
                 )
             )
     return found
@@ -319,8 +440,8 @@ def to_forecast(questions: Iterable[OpenQuestion], now: datetime, skip: Iterable
     forecast_posts = {q.post_id for q in questions if q.forecast or not q.known}
     chosen: dict[int, OpenQuestion] = {}
     for q in sorted(questions, key=lambda q: (q.close_time, q.post_id)):
-        if q.post_id in forecast_posts or q.post_id in skipped or q.post_id in chosen:
-            continue
+        if q.post_id in forecast_posts or q.post_id in skipped or q.post_id in chosen or not q.single:
+            continue  # group posts: forecasting-tools fetches single-question posts only (step 29)
         if q.close_time - now >= QUESTION_MIN_TIME_TO_CLOSE:
             chosen[q.post_id] = q
     return list(chosen.values())
@@ -415,6 +536,7 @@ class RunStats:
     failed: dict[str, int] = field(default_factory=dict)
     failed_posts: list[int] = field(default_factory=list)
     drafts_per_forecast: dict[int, int] = field(default_factory=dict)
+    drafts_by_provider: dict[str, int] = field(default_factory=dict)
     critic_used: int = 0
     comments_posted: int = 0
     comments_pending: list[int] = field(default_factory=list)
@@ -450,6 +572,7 @@ class RunStats:
             f"- Too close to their close to start: {self.too_late}",
             f"- Failed: {sum(self.failed.values())} by error type {_safe_value(self.failed)} (posts {_safe_value(self.failed_posts)})",
             f"- Drafts per forecast (drafts:forecasts): {_safe_value(self.drafts_per_forecast)}; critic used on {self.critic_used}",
+            f"- Drafts by provider (all forecasts): {_safe_value(self.drafts_by_provider)}",
             f"- Private comments posted: {self.comments_posted}; pending (forecast without comment yet): "
             f"{len(self.comments_pending)} (posts {_safe_value(self.comments_pending)}); pending ones posted now: {self.pending_posted}",
             f"- Azure: ${self.azure_usd:.4f}; searches: Tavily {self.tavily}, Exa {self.exa}, market APIs {self.market_requests}",
@@ -574,8 +697,12 @@ class SearchLedger:
     def __init__(self, path: str | None) -> None:
         self.path = path
         data = _load(path)
+        self.loaded = bool(data)
         self.exa: dict[str, int] = {k: int(v) for k, v in (data.get("exa") or {}).items()}
         self.tavily: dict[str, int] = {k: int(v) for k, v in (data.get("tavily") or {}).items()}
+        # Step 29: Exa per month too (MiniBench's Exa share is monthly). A file from before has
+        # only the last days; the forecasts it does not cover are counted the stateless way.
+        self.exa_months: dict[str, int] = {k: int(v) for k, v in (data.get("exa_month") or {}).items()}
 
     @staticmethod
     def _day(now: datetime) -> str:
@@ -591,16 +718,26 @@ class SearchLedger:
     def tavily_month(self, now: datetime) -> int:
         return self.tavily.get(self._month(now), 0)
 
+    def exa_month(self, now: datetime) -> int:
+        month = self._month(now)
+        if month in self.exa_months:
+            return self.exa_months[month]
+        return sum(v for k, v in self.exa.items() if k.startswith(month))
+
     def add(self, now: datetime, exa: int, tavily: int) -> None:
+        # The month's total is written every time, before the days it may come from are pruned.
+        self.exa_months[self._month(now)] = self.exa_month(now) + exa
         if exa:
             self.exa[self._day(now)] = self.exa_today(now) + exa
         if tavily:
             self.tavily[self._month(now)] = self.tavily_month(now) + tavily
         keep = self._day(now - timedelta(days=3))
         self.exa = {k: v for k, v in self.exa.items() if k >= keep}
-        self.tavily = {k: v for k, v in self.tavily.items() if k >= self._month(now - timedelta(days=40))}
+        old_month = self._month(now - timedelta(days=40))
+        self.tavily = {k: v for k, v in self.tavily.items() if k >= old_month}
+        self.exa_months = {k: v for k, v in self.exa_months.items() if k >= old_month}
         if self.path:
-            _atomic_write(self.path, {"exa": self.exa, "tavily": self.tavily})
+            _atomic_write(self.path, {"exa": self.exa, "tavily": self.tavily, "exa_month": self.exa_months})
 
 
 class PendingComments:

@@ -97,9 +97,10 @@ jobs:
           EXA_API_KEY: ${{ secrets.EXA_API_KEY }}
           AZURE_OPENAI_API_KEY: ${{ secrets.AZURE_OPENAI_API_KEY }}
           AZURE_OPENAI_ENDPOINT: ${{ secrets.AZURE_OPENAI_ENDPOINT }}
-          # Per-run caps. The binding limits are MiniBench's per-day shares (minibench.SHARES,
-          # counted per provider day from its forecasts and its ledger), Azure $0.50 a day,
-          # Exa 14 a day and Tavily 450 a month; these only bound one run.
+          # Per-run caps. The binding limits are MiniBench's shares (minibench.SHARES per provider
+          # day, Groq 60,000 tokens a day, Azure $0.50 a day, Exa 2,250 and Tavily 450 a month),
+          # counted from its ledger, and statelessly from its forecasts for any forecast the ledger
+          # does not know (step 29); these only bound one run.
           MAX_LLM_CALLS_PER_RUN: "200"
           MAX_METACULUS_REQUESTS_PER_RUN: "120"
           MAX_ASKNEWS_CALLS_PER_RUN: "0" # AskNews is not used on MiniBench
@@ -110,10 +111,10 @@ jobs:
           MAX_GEMINI_LITE_CALLS_PER_RUN: "175"
           MAX_GEMINI_LITE_FALLBACK_CALLS_PER_RUN: "240"
           MAX_GEMINI_CRITIC_CALLS_PER_RUN: "9"
-          MAX_GROQ_CALLS_PER_RUN: "8"
+          MAX_GROQ_CALLS_PER_RUN: "20"
           MAX_AZURE_CALLS_PER_RUN: "60"
           AZURE_MAX_USD_PER_RUN: "0.15"
-          MAX_EXA_SEARCHES_PER_RUN: "14"
+          MAX_EXA_SEARCHES_PER_RUN: "30"
           MAX_MARKET_REQUESTS_PER_RUN: "120"
           PROVIDER_LEDGER_FILE: ".provider_usage_minibench.json"
           MINIBENCH_PENDING_FILE: ".minibench_pending.json"

@@ -294,6 +294,7 @@ class ProviderLedger:
         path: str | os.PathLike[str] | None = None,
         now: Callable[[], datetime] | None = None,
         track_day_usd: bool = False,
+        track_minibench: bool = False,
     ) -> None:
         self.path = Path(path) if path else None
         self._now = now or (lambda: datetime.now(timezone.utc))
@@ -303,12 +304,25 @@ class ProviderLedger:
         self.track_day_usd = track_day_usd
         if track_day_usd:
             self.data["usd_days"] = {}
+        # Step 29, MiniBench only: tokens per quota day (Groq's share is in tokens) and the posts
+        # whose forecast this ledger has counted (post id -> time), so a forecast it does not know
+        # (a lost or older ledger) is counted the stateless way and the others by their actual calls.
+        self.track_minibench = track_minibench
+        if track_minibench:
+            self.data["token_days"] = {}
+            self.data["forecasts"] = {}
+        # True when a ledger file was read (False: none yet, or unreadable); has_forecast_record: that
+        # file already records forecasts (a MiniBench ledger written from step 29 on).
+        self.loaded = False
+        self.has_forecast_record = False
         if self.path is not None and self.path.exists():
             try:
                 loaded = json.loads(self.path.read_text(encoding="utf-8"))
                 for key in self.data:
                     if isinstance(loaded.get(key), dict):
                         self.data[key] = loaded[key]
+                self.loaded = isinstance(loaded, dict)
+                self.has_forecast_record = self.loaded and isinstance(loaded.get("forecasts"), dict)
             except (OSError, ValueError, AttributeError) as e:
                 logger.warning(f"Provider ledger unreadable ({e.__class__.__name__}); starting empty")
 
@@ -343,6 +357,34 @@ class ProviderLedger:
         """Dollars recorded today (UTC); 0 unless the ledger tracks days (MiniBench)."""
         return float(self.data.get("usd_days", {}).get(name, {}).get(self._day("UTC"), 0.0))
 
+    def day_tokens(self, quota: Quota) -> int:
+        """Tokens recorded in the quota's day; 0 unless the ledger tracks them (MiniBench)."""
+        return int(self.data.get("token_days", {}).get(quota.name, {}).get(self._day(quota.day_zone), 0))
+
+    def add_tokens(self, quota: Quota, tokens: int) -> None:
+        if not self.track_minibench or not tokens:
+            return
+        days = self.data["token_days"].setdefault(quota.name, {})
+        day = self._day(quota.day_zone)
+        days[day] = max(0, int(days.get(day, 0)) + int(tokens))
+        self.save()
+
+    def known_forecasts(self) -> dict[int, datetime]:
+        """The MiniBench forecasts whose calls this ledger counted (post id -> when)."""
+        out = {}
+        for key, when in (self.data.get("forecasts") or {}).items():
+            try:
+                out[int(key)] = datetime.fromisoformat(str(when))
+            except ValueError:
+                continue
+        return out
+
+    def add_forecast(self, post_id: int, when: datetime) -> None:
+        if not self.track_minibench:
+            return
+        self.data["forecasts"][str(int(post_id))] = when.astimezone(timezone.utc).isoformat()
+        self.save()
+
     def hold(self, provider: str) -> str | None:
         return self.data["holds"].get(provider)
 
@@ -359,9 +401,14 @@ class ProviderLedger:
         if self.path is None:
             return
         keep_from = (self._now() - timedelta(days=3)).strftime("%Y-%m-%d")
-        for days in [*self.data["days"].values(), *self.data.get("usd_days", {}).values()]:
+        for days in [*self.data["days"].values(), *self.data.get("usd_days", {}).values(),
+                     *self.data.get("token_days", {}).values()]:
             for day in [d for d in days if d < keep_from]:
                 del days[day]
+        if "forecasts" in self.data:
+            # Kept 40 days: the month's searches are reconciled against them too.
+            forecasts_from = (self._now() - timedelta(days=40)).isoformat()
+            self.data["forecasts"] = {k: v for k, v in self.data["forecasts"].items() if str(v) >= forecasts_from}
         try:
             tmp = self.path.with_suffix(self.path.suffix + ".tmp")
             tmp.write_text(json.dumps(self.data, indent=1, sort_keys=True), encoding="utf-8")
@@ -384,6 +431,8 @@ class ProviderRegistry:
         day_floors: Mapping[str, int] | None = None,
         azure_usd_day_cap: float | None = None,
         azure_usd_day_floor: float = 0.0,
+        day_token_caps: Mapping[str, int] | None = None,
+        day_token_floors: Mapping[str, int] | None = None,
     ) -> None:
         self._env = os.environ if env is None else env
         # Step 26, MiniBench only (None/empty everywhere else, so the Cup's caps are QUOTAS' per_day):
@@ -394,6 +443,13 @@ class ProviderRegistry:
         self.day_floors: dict[str, int] = dict(day_floors or {})
         self.azure_usd_day_cap = azure_usd_day_cap
         self.azure_usd_day_floor = azure_usd_day_floor
+        # Step 29, MiniBench only (empty for the Cup): a share in tokens per quota day (Groq's free
+        # limit that binds is 200,000 tokens a day), and a floor for what was used before this run.
+        # A call is sent only if its worst case (estimated prompt + maximum output) fits; afterwards
+        # the provider's reported usage replaces the worst case.
+        self.day_token_caps: dict[str, int] = dict(day_token_caps or {})
+        self.day_token_floors: dict[str, int] = dict(day_token_floors or {})
+        self.run_tokens: dict[str, int] = {}
         self.ledger = ledger or ProviderLedger()
         self.transport = transport
         self._sleep = sleep
@@ -467,6 +523,11 @@ class ProviderRegistry:
             return f"per-run cap reached ({self.calls[quota.name]}/{self.per_run[quota.name]})"
         if self.day_used(quota) >= self.day_cap(quota):
             return f"per-day cap reached ({self.day_used(quota)}/{self.day_cap(quota)})"
+        if quota.name in self.day_token_caps:
+            need = (input_tokens or spec.max_input_tokens) + spec.max_output_tokens
+            used, cap = self.day_tokens_used(quota), self.day_token_caps[quota.name]
+            if used + need > cap:
+                return f"per-day token share reached ({used} + up to {need} > {cap})"
         if input_tokens > spec.max_input_tokens:
             return f"prompt too large (~{input_tokens} tokens, limit {spec.max_input_tokens})"
         if quota.provider == "azure":
@@ -493,6 +554,16 @@ class ProviderRegistry:
         floor = self.day_floors.get(quota.name)
         ledger = self.ledger.day_count(quota)
         return ledger if floor is None else max(ledger, floor + self.calls[quota.name])
+
+    def day_tokens_used(self, quota: Quota) -> int:
+        floor = self.day_token_floors.get(quota.name)
+        ledger = self.ledger.day_tokens(quota)
+        run = self.run_tokens.get(quota.name, 0)
+        return max(ledger, run) if floor is None else max(ledger, floor + run)
+
+    def _add_tokens(self, quota: Quota, tokens: int) -> None:
+        self.run_tokens[quota.name] = max(0, self.run_tokens.get(quota.name, 0) + tokens)
+        self.ledger.add_tokens(quota, tokens)
 
     def azure_day_usd(self) -> float:
         return max(self.ledger.day_usd("azure"), self.azure_usd_day_floor + self.azure_usd)
@@ -524,11 +595,18 @@ class ProviderRegistry:
             self.calls[quota.name] += 1
             self.model_calls[llm.model] = self.model_calls.get(llm.model, 0) + 1
             self.ledger.add_call(quota)
+            # A token share counts the worst case first; a failed request keeps it (it may have counted).
+            reserved = tokens + spec.max_output_tokens if quota.name in self.day_token_caps else 0
+            if reserved:
+                self._add_tokens(quota, reserved)
             try:
                 if provider.litellm:
                     response = await litellm_call(llm, prompt)
                 else:
                     response = await self._direct_call(spec, provider, llm, prompt, tokens)
+                    used = getattr(response, "total_tokens_used", None)
+                    if reserved and isinstance(used, int) and used > 0:
+                        self._add_tokens(quota, used - reserved)
             except Exception as e:
                 wait = self._after_failure(spec, quota, e, attempt)
                 if wait is None:
