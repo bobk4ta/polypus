@@ -1,0 +1,54 @@
+[
+  {
+    "id": "id-nvidia-stock",
+    "question": "Nvidia stock at 200$ anytime by the end of 2028",
+    "outcomeType": "BINARY",
+    "probability": 0.6097560975609757,
+    "closeTime": 1861941600000,
+    "lastBetTime": 1794389703955,
+    "isResolved": false,
+    "volume": 75,
+    "uniqueBettorCount": 3,
+    "url": "https://manifold.markets/Calde/nvidia-stock-at-200-anytime-by-the",
+    "slug": "nvidia-stock-at-200-anytime-by-the"
+  },
+  {
+    "id": "id-acx-2026-wil",
+    "question": "[ACX 2026] Will Nvidia's stock price close below $100 on any day in 2026?",
+    "outcomeType": "BINARY",
+    "probability": 0.045648018089217354,
+    "closeTime": 1798761540000,
+    "lastBetTime": 1794020413597,
+    "isResolved": false,
+    "volume": 25347.065346382486,
+    "uniqueBettorCount": 43,
+    "url": "https://manifold.markets/DaftPunkRock/acx-2026-will-nvidias-stock-price-c",
+    "slug": "acx-2026-will-nvidias-stock-price-c"
+  },
+  {
+    "id": "id-which-of-the",
+    "question": "Which of these prices will NVIDIA stock close above before January 1, 2027?",
+    "outcomeType": "MULTIPLE_CHOICE",
+    "probability": null,
+    "closeTime": 1798779599000,
+    "lastBetTime": 1794286342305,
+    "isResolved": false,
+    "volume": 2553.3239370037463,
+    "uniqueBettorCount": 22,
+    "url": "https://manifold.markets/Chimpy/which-of-these-prices-will-nvidia-n",
+    "slug": "which-of-these-prices-will-nvidia-n"
+  },
+  {
+    "id": "id-will-nvidia-",
+    "question": "Will Nvidia NVDA stock drop more than 50% from its peak at any point by the end of 2026?",
+    "outcomeType": "BINARY",
+    "probability": 0.024347732991947778,
+    "closeTime": 1798790340000,
+    "lastBetTime": 1793900393469,
+    "isResolved": false,
+    "volume": 7807.270807493582,
+    "uniqueBettorCount": 61,
+    "url": "https://manifold.markets/JTX/will-nvidia-nvda-stock-drop-more-th",
+    "slug": "will-nvidia-nvda-stock-drop-more-th"
+  }
+]

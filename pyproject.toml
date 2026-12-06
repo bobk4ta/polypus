@@ -1,0 +1,29 @@
+[project]
+name = "polypus"
+version = "0.1.0"
+description = "A hobbyist, non-commercial Metaculus FutureEval forecasting bot"
+authors = [{ name = "Borislav Georgiev" }]
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "python-decouple>=3.8,<4",
+    "requests>=2.32.3,<3",
+    "asknews>=0.13.11,<0.14",
+    "numpy>=2.3.0,<3",
+    "openai>=2.0.0,<3",
+    "python-dotenv>=1.0.1,<2",
+    "forecasting-tools>=0.3.0,<0.4.0",
+]
+
+[dependency-groups]
+integrations = [
+    "lightningrod-ai>=0.1.14,<0.2",
+    "metaculus-bot-review>=0.1.1,<0.2",
+]
+dev = [
+    "ipykernel>=6.29.5,<7",
+]
+
+[tool.uv]
+exclude-newer = "7 days"
+exclude-newer-package = { forecasting-tools = false }

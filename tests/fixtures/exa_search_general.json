@@ -1,0 +1,42 @@
+{
+  "costDollars": {
+    "total": 0.004,
+    "search": {
+      "neural": 0.004
+    }
+  },
+  "results": [
+    {
+      "title": "Acme Chips - Stock Quote & Chart",
+      "url": "https://investors.acme-chips.example/stock-quote",
+      "publishedDate": null,
+      "highlights": [
+        "| Stock Date | Stock Price |\n| --- | --- |\n| November 10, 2026 | 86.10 |"
+      ]
+    },
+    {
+      "title": "Acme Chips (ACMC) Stock Price History",
+      "url": "https://stock-history.example/stocks/acmc/history/",
+      "publishedDate": null,
+      "highlights": [
+        "| Date | Open | High | Low | Close |\n| --- | --- | --- | --- | --- |\n| Nov 10, 2026 | 88.0 | 88.4 | 85.9 | 86.1 |"
+      ]
+    },
+    {
+      "title": "Acme Chips Historical Prices",
+      "url": "https://quotes.example/quote/ACMC/history/",
+      "publishedDate": null,
+      "highlights": [
+        "capital gain distributions. | Volume | 1,000,000 | capital gain distributions. | Volume | 1,000,000 | capital gain distributions. | Volume | 1,000,000 | capital gain distributions. | Volume | 1,000,000 | capital gain distributions. | Volume | 1,000,000 | capital gain distributions. | Volume | 1,000,000 | capital gain distributions. | Volume | 1,000,000 | capital gain distributions. | Volume | 1,000,000 | capital gain distributions. | Volume | 1,000,000 | capital gain distributions. | Volume | 1,000,000 | capital gain distributions. | Volume | 1,000,000 | capital gain distributions. | Volume | 1,000,000 |"
+      ]
+    },
+    {
+      "title": "Acme Chips stock: 25.3% below its October record",
+      "url": "https://bell-daily.example/p/acme-chips-vs-index",
+      "publishedDate": "2026-11-10T12:09:27.000Z",
+      "highlights": [
+        "from its October 6 record, while the index is down 4%. from its October 6 record, while the index is down 4%. from its October 6 record, while the index is down 4%. from its October 6 record, while the index is down 4%. from its October 6 record, while the index is down 4%. from its October 6 record, while the index is down 4%. from its October 6 record, while the index is down 4%. from its October 6 record, while the index is down 4%. from its October 6 record, while the index is down 4%. from its October 6 record, while the index is down 4%. from its October 6 record, while the index is down 4%."
+      ]
+    }
+  ]
+}

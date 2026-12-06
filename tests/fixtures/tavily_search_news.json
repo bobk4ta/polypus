@@ -1,0 +1,54 @@
+{
+  "query": "Lake Varn ferry service resumed winter timetable",
+  "follow_up_questions": null,
+  "answer": null,
+  "images": [],
+  "results": [
+    {
+      "url": "https://www.harbour-gazette.example/news/varn-ferry-winter",
+      "title": "Varn ferry  keeps its winter timetable",
+      "content": "## Ferry news\n\nThe made-up Lake Varn ferry will keep two crossings a day through the winter, the operator said on Monday. The made-up Lake Varn ferry will keep two crossings a day through the winter, the operator said on Monday. The made-up Lake Varn ferry will keep two crossings a day through the winter, the operator said on Monday. The made-up Lake Varn ferry will keep two crossings a day through the winter, the operator said on Monday. The made-up Lake Varn ferry will keep two crossings a day through the winter, the operator said on Monday. The made-up Lake Varn ferry will keep two crossings a day through the winter, the operator said on Monday. The made-up Lake Varn ferry will keep two crossings a day through the winter, the operator said on Monday. The made-up Lake Varn ferry will keep two crossings a day through the winter, the operator said on Monday. The made-up Lake Varn ferry will keep two crossings a day through the winter, the operator said on Monday. The made-up Lake Varn ferry will keep two crossings a day through the winter, the operator said on Monday. The made-up Lake Varn ferry will keep two crossings a day through the winter, the operator said on Monday. The made-up Lake Varn ferry will keep two crossings a day through the winter, the operator said on Monday. The made-up Lake Varn ferry will keep two crossings a day through the winter, the operator said on Monday. The made-up Lake Varn ferry will keep two crossings a day through the winter, the operator said on Monday. The made-up Lake Varn ferry will keep two crossings a day through the winter, the operator said on Monday.",
+      "score": 0.6,
+      "raw_content": null,
+      "published_date": "Mon, 26 Oct 2026 22:00:00 GMT",
+      "id": "000000-00"
+    },
+    {
+      "url": "https://ferry-facts.example/operators/varn",
+      "title": "Varn Ferry Company",
+      "content": "# Varn Ferry Company\nFounded: 1952\nRoutes: 2\n\nA short profile page without a date.",
+      "score": 0.51,
+      "raw_content": null,
+      "id": "000001-01"
+    },
+    {
+      "url": "https://www.lakeside-weekly.example/2026/10/ferry-fares",
+      "title": "Ferry fares on Lake Varn rise by 5%",
+      "content": "Fares rise by 5% from November.\n\n[...] The operator cited fuel costs.",
+      "score": 0.42,
+      "raw_content": null,
+      "published_date": "Sun, 25 Oct 2026 11:00:00 GMT",
+      "id": "000002-02"
+    },
+    {
+      "url": "https://transport-notes.example/varn-ferry-faq",
+      "title": "Lake Varn ferry: questions and answers",
+      "content": "Crossings take forty minutes and run unless ice closes the harbour. Crossings take forty minutes and run unless ice closes the harbour. Crossings take forty minutes and run unless ice closes the harbour. Crossings take forty minutes and run unless ice closes the harbour. Crossings take forty minutes and run unless ice closes the harbour. Crossings take forty minutes and run unless ice closes the harbour. Crossings take forty minutes and run unless ice closes the harbour. Crossings take forty minutes and run unless ice closes the harbour. Crossings take forty minutes and run unless ice closes the harbour. Crossings take forty minutes and run unless ice closes the harbour. Crossings take forty minutes and run unless ice closes the harbour. Crossings take forty minutes and run unless ice closes the harbour. Crossings take forty minutes and run unless ice closes the harbour. Crossings take forty minutes and run unless ice closes the harbour. Crossings take forty minutes and run unless ice closes the harbour. Crossings take forty minutes and run unless ice closes the harbour. Crossings take forty minutes and run unless ice closes the harbour. Crossings take forty minutes and run unless ice closes the harbour.",
+      "score": 0.33,
+      "raw_content": null,
+      "published_date": "Fri, 30 Oct 2026 17:00:00 GMT",
+      "id": "000003-03"
+    },
+    {
+      "url": "https://regional-blog.example",
+      "title": "Regional Blog",
+      "content": "by the editors [...] notes on local transport, including the ferry.",
+      "score": 0.24,
+      "raw_content": null,
+      "published_date": "Fri, 23 Oct 2026 16:00:00 GMT",
+      "id": "000004-04"
+    }
+  ],
+  "response_time": 1.0,
+  "request_id": "00000000-0000-4000-8000-000000000001"
+}

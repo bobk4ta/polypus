@@ -1,0 +1,115 @@
+{
+  "total_results_count": 120,
+  "current_page": [
+    {
+      "type": "contract",
+      "series_ticker": "KXCEONVDA",
+      "series_title": "Nvidia CEO leaving",
+      "event_ticker": "KXCEONVDA-01JAN33",
+      "event_title": "When will Jensen Huang leave as Nvidia CEO?",
+      "event_subtitle": "Before Jan 1, 2033",
+      "category": "Financials",
+      "total_volume": 896083,
+      "active_market_count": 6,
+      "markets": [
+        {
+          "ticker": "KXCEONVDA-01JAN33-01JAN28",
+          "title": "Will Jensen Huang leave as Nvidia CEO before Jan 1, 2028?",
+          "yes_subtitle": "Before Jan 1, 2028",
+          "yes_bid_dollars": "0.4700",
+          "yes_ask_dollars": "0.4800",
+          "last_price_dollars": "0.4800",
+          "yes_bid": 47,
+          "yes_ask": 48,
+          "last_price": 48,
+          "close_ts": "2028-01-01T15:00:00Z",
+          "result": "",
+          "volume": 258283
+        },
+        {
+          "ticker": "KXCEONVDA-01JAN33-01JAN29",
+          "title": "Will Jensen Huang leave as Nvidia CEO before Jan 1, 2029?",
+          "yes_subtitle": "Before Jan 1, 2029",
+          "yes_bid_dollars": "0.5300",
+          "yes_ask_dollars": "0.5400",
+          "last_price_dollars": "0.5300",
+          "yes_bid": 53,
+          "yes_ask": 54,
+          "last_price": 53,
+          "close_ts": "2029-01-01T15:00:00Z",
+          "result": "",
+          "volume": 42084
+        },
+        {
+          "ticker": "KXCEONVDA-01JAN33-01JUL27",
+          "title": "Will Jensen Huang leave as Nvidia CEO before Jul 1, 2027?",
+          "yes_subtitle": "Before Jul 1, 2027",
+          "yes_bid_dollars": "0.3900",
+          "yes_ask_dollars": "0.4000",
+          "last_price_dollars": "0.4000",
+          "yes_bid": 39,
+          "yes_ask": 40,
+          "last_price": 40,
+          "close_ts": "2027-07-01T14:00:00Z",
+          "result": "",
+          "volume": 542882
+        }
+      ]
+    },
+    {
+      "type": "contract",
+      "series_ticker": "KXEARNINGSMENTIONNVDA",
+      "series_title": "NVDA Earnings Mention",
+      "event_ticker": "KXEARNINGSMENTIONNVDA-26NOV18",
+      "event_title": "What will NVIDIA say during their next earnings call?",
+      "event_subtitle": "On Nov 18, 2026",
+      "category": "Mentions",
+      "total_volume": 17551,
+      "active_market_count": 24,
+      "markets": [
+        {
+          "ticker": "KXEARNINGSMENTIONNVDA-26NOV18-TAIW",
+          "title": "What will NVIDIA Corporation say during their next earnings call?",
+          "yes_subtitle": "Taiwan",
+          "yes_bid_dollars": "0.4300",
+          "yes_ask_dollars": "0.4900",
+          "last_price_dollars": "0.4300",
+          "yes_bid": 43,
+          "yes_ask": 49,
+          "last_price": 43,
+          "close_ts": "2026-12-02T15:00:00Z",
+          "result": "",
+          "volume": 2470
+        },
+        {
+          "ticker": "KXEARNINGSMENTIONNVDA-26NOV18-ISAA",
+          "title": "What will NVIDIA Corporation say during their next earnings call?",
+          "yes_subtitle": "Isaac",
+          "yes_bid_dollars": "0.4300",
+          "yes_ask_dollars": "0.4700",
+          "last_price_dollars": "0.5000",
+          "yes_bid": 43,
+          "yes_ask": 47,
+          "last_price": 50,
+          "close_ts": "2026-12-02T15:00:00Z",
+          "result": "",
+          "volume": 736
+        },
+        {
+          "ticker": "KXEARNINGSMENTIONNVDA-26NOV18-SELF",
+          "title": "What will NVIDIA Corporation say during their next earnings call?",
+          "yes_subtitle": "Self Driving",
+          "yes_bid_dollars": "0.4100",
+          "yes_ask_dollars": "0.4300",
+          "last_price_dollars": "0.4300",
+          "yes_bid": 41,
+          "yes_ask": 43,
+          "last_price": 43,
+          "close_ts": "2026-12-02T15:00:00Z",
+          "result": "",
+          "volume": 332
+        }
+      ]
+    }
+  ]
+}

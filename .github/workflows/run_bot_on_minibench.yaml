@@ -1,0 +1,130 @@
+name: Forecast on MiniBench
+
+# Step 26 (owner's decision 2026-12-01: the tournament lock is lifted for MiniBench only).
+# Trigger: cron-job.org job "metaculus-minibench-dispatch" (time zone Europe/Sofia, minute 45:
+# every hour on Monday and Tuesday, every even hour Wednesday to Sunday), POST
+# .../actions/workflows/run_bot_on_minibench.yaml/dispatches with {"ref":"main"}.
+# No GitHub schedule: it started the Cup's backup 6-13 hours late, and
+# MiniBench questions are open for 3 hours.
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "minibench (the active round) or bot-testing-area (one question: a live check of the same code)"
+        type: choice
+        options:
+          - minibench
+          - bot-testing-area
+        default: minibench
+      check_only:
+        description: "Run only the cheap check (counts and post ids; nothing is forecast)"
+        type: boolean
+        required: false
+        default: false
+
+# MiniBench runs never overlap each other. Deliberately not the Cup's group: there a newer
+# pending run cancels an older pending one, which could be a Cup run. MiniBench yields to the
+# Cup instead: no start while a Cup run is queued or running or between 08:50 and 09:40 Sofia
+# time, and a run already going takes no new question then (minibench_check.py, main.run_minibench).
+concurrency:
+  group: minibench
+  cancel-in-progress: false
+
+jobs:
+  minibench_job:
+    # Off unless the repository variable MINIBENCH_ENABLED is "true": a skipped job uses no
+    # runner and no Actions minutes. The bot-testing-area check and a check-only run go regardless.
+    if: vars.MINIBENCH_ENABLED == 'true' || inputs.target == 'bot-testing-area' || inputs.check_only
+    runs-on: ubuntu-24.04 # pinned for the season, as the other workflows
+    timeout-minutes: 55 # a run takes no new question after 45 minutes (minibench.MAX_RUN_MINUTES)
+    permissions:
+      actions: read # the Cup's runs and this month's minutes
+      contents: read # checkout
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+      # The runner's own python3, standard library only: no uv, no dependencies, no LLM key.
+      # Prints counts, post ids, timings and reasons only.
+      - name: Cheap check
+        id: check
+        run: python3 minibench_check.py
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          METACULUS_TOKEN: ${{ secrets.METACULUS_TOKEN }}
+          TARGET: ${{ inputs.target || 'minibench' }}
+      - uses: actions/setup-python@v7
+        if: steps.check.outputs.run == 'true' && !inputs.check_only
+        with:
+          python-version: "3.11"
+      - name: Install uv
+        if: steps.check.outputs.run == 'true' && !inputs.check_only
+        uses: astral-sh/setup-uv@v10.3.0
+        with:
+          version: "0.13.1"
+      - name: Install dependencies
+        if: steps.check.outputs.run == 'true' && !inputs.check_only
+        run: uv sync --locked
+      # MiniBench's own counts (provider ledger, searches) and any comment still to post.
+      # Separate from the Cup's ledger cache. A cache problem never fails the run: the
+      # per-day shares are also counted from the bot's forecasts on Metaculus.
+      - name: Restore MiniBench state
+        if: steps.check.outputs.run == 'true' && !inputs.check_only
+        uses: actions/cache/restore@v6
+        continue-on-error: true
+        with:
+          path: |
+            .provider_usage_minibench.json
+            .minibench_searches.json
+            .minibench_pending.json
+          key: minibench-state-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: minibench-state-
+      # stdout and stderr go to /dev/null; file descriptor 3 (this step's log) gets only the
+      # content-free lines of minibench.SafeLog. ALLOW_SCORED_TOURNAMENTS is never set here.
+      - name: Run MiniBench
+        if: steps.check.outputs.run == 'true' && !inputs.check_only
+        run: |
+          uv run python main.py --mode minibench --minibench-target "$TARGET" 3>&1 >/dev/null 2>&1
+        env:
+          TARGET: ${{ inputs.target || 'minibench' }}
+          MINIBENCH_RUN_MINUTES: ${{ steps.check.outputs.budget_minutes }}
+          MINIBENCH_MAX_QUESTIONS: ${{ inputs.target == 'bot-testing-area' && '1' || '' }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          METACULUS_TOKEN: ${{ secrets.METACULUS_TOKEN }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          TAVILY_API_KEY: ${{ secrets.TAVILY_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          EXA_API_KEY: ${{ secrets.EXA_API_KEY }}
+          AZURE_OPENAI_API_KEY: ${{ secrets.AZURE_OPENAI_API_KEY }}
+          AZURE_OPENAI_ENDPOINT: ${{ secrets.AZURE_OPENAI_ENDPOINT }}
+          # Per-run caps. The binding limits are MiniBench's per-day shares (minibench.SHARES,
+          # counted per provider day from its forecasts and its ledger), Azure $0.50 a day,
+          # Exa 14 a day and Tavily 450 a month; these only bound one run.
+          MAX_LLM_CALLS_PER_RUN: "200"
+          MAX_METACULUS_REQUESTS_PER_RUN: "120"
+          MAX_ASKNEWS_CALLS_PER_RUN: "0" # AskNews is not used on MiniBench
+          MAX_NEWS_REQUESTS_PER_RUN: "48"
+          MAX_TAVILY_SEARCHES_PER_RUN: "45"
+          MAX_OPENROUTER_CALLS_PER_RUN: "12"
+          MAX_GEMINI_FLASH_CALLS_PER_RUN: "10"
+          MAX_GEMINI_LITE_CALLS_PER_RUN: "175"
+          MAX_GEMINI_LITE_FALLBACK_CALLS_PER_RUN: "240"
+          MAX_GEMINI_CRITIC_CALLS_PER_RUN: "9"
+          MAX_GROQ_CALLS_PER_RUN: "8"
+          MAX_AZURE_CALLS_PER_RUN: "60"
+          AZURE_MAX_USD_PER_RUN: "0.15"
+          MAX_EXA_SEARCHES_PER_RUN: "14"
+          MAX_MARKET_REQUESTS_PER_RUN: "120"
+          PROVIDER_LEDGER_FILE: ".provider_usage_minibench.json"
+          MINIBENCH_PENDING_FILE: ".minibench_pending.json"
+          MINIBENCH_SEARCH_LEDGER: ".minibench_searches.json"
+      - name: Save MiniBench state
+        if: always() && steps.check.outputs.run == 'true' && !inputs.check_only
+        uses: actions/cache/save@v6
+        continue-on-error: true
+        with:
+          path: |
+            .provider_usage_minibench.json
+            .minibench_searches.json
+            .minibench_pending.json
+          key: minibench-state-${{ github.run_id }}-${{ github.run_attempt }}

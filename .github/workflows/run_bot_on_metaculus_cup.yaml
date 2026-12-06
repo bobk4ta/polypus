@@ -1,0 +1,112 @@
+name: Forecast on Metaculus Cup
+
+# Primary trigger: cron-job.org POSTs workflow_dispatch daily at 09:07 Europe/Sofia.
+# GitHub's schedule is only a backup: it fires hours late, and
+# 10:17 UTC + an 8 h delay still lands on the same UTC day. The daily guard makes
+# whichever trigger comes second a no-op.
+on:
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Run even if a Cup run already succeeded or is running today (UTC)"
+        type: boolean
+        required: false
+        default: false
+  schedule:
+    - cron: "17 10 * * *" # daily 10:17 UTC backup (off-peak, not on the hour)
+
+# Add concurrency group to prevent parallel runs
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+
+# Daily job to run the simple forecast bot
+jobs:
+  forecast_job:
+    runs-on: ubuntu-24.04 # pinned for the season (ubuntu-latest is moving to 26.04)
+    timeout-minutes: 35 # v5.0: more calls per question, paced (Groq one request a minute); v5.1: plus the critic and revisions
+    permissions:
+      actions: read # daily guard lists this workflow's runs
+      contents: read # checkout
+    steps: # sets up the steps that will be run in order
+      # setup repository with all necessary dependencies - keep as is
+      - name: Check out repository
+        uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+      # Before any dependency install, Metaculus, AskNews or LLM call (stdlib only).
+      - name: Daily guard
+        id: guard
+        run: python daily_guard.py
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FORCE: ${{ inputs.force && 'true' || 'false' }}
+          SCHEDULE: ${{ github.event.schedule }}
+      - name: Install uv
+        if: steps.guard.outputs.skip != 'true'
+        uses: astral-sh/setup-uv@v10.3.0
+        with:
+          version: "0.13.1"
+      - name: Install dependencies
+        if: steps.guard.outputs.skip != 'true'
+        run: uv sync --locked
+      # Per-day provider counts shared by the runs of one day (providers.py). A cache
+      # problem never fails the run: without the file the per-run caps still hold.
+      - name: Restore provider usage ledger
+        if: steps.guard.outputs.skip != 'true'
+        uses: actions/cache/restore@v6
+        continue-on-error: true
+        with:
+          path: .provider_usage.json
+          key: provider-usage-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: provider-usage-
+      - name: Run bot
+        if: steps.guard.outputs.skip != 'true'
+        run: |
+          uv run python main.py --mode metaculus_cup
+        # this reads the environment variables from the github repository.
+        # Store under Settings --> Secrets and variables --> Actions
+        # Same keys and per-run caps as local runs (.env). Models are pinned to free
+        # OpenRouter models plus the allowlisted Gemini, Groq and Azure gpt-5-mini models
+        # (providers.py); RunGuards refuses anything else. ALLOW_SCORED_TOURNAMENTS is deliberately
+        # never set here.
+        env:
+          METACULUS_TOKEN: ${{ secrets.METACULUS_TOKEN }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          ASKNEWS_API_KEY: ${{ secrets.ASKNEWS_API_KEY }}
+          TAVILY_API_KEY: ${{ secrets.TAVILY_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          EXA_API_KEY: ${{ secrets.EXA_API_KEY }}
+          AZURE_OPENAI_API_KEY: ${{ secrets.AZURE_OPENAI_API_KEY }}
+          AZURE_OPENAI_ENDPOINT: ${{ secrets.AZURE_OPENAI_ENDPOINT }}
+          MAX_LLM_CALLS_PER_RUN: "60"
+          MAX_METACULUS_REQUESTS_PER_RUN: "20"
+          MAX_ASKNEWS_CALLS_PER_RUN: "21"
+          MAX_NEWS_REQUESTS_PER_RUN: "36"
+          MAX_TAVILY_SEARCHES_PER_RUN: "9"
+          MAX_QUESTIONS_PER_RUN: "3"
+          # v5.0: MAX_LLM_CALLS_PER_RUN is the total across providers; the per-provider
+          # caps below keep each one at least 15 requests a day under its free limit
+          # (providers.py has the limits and the per-day caps). Azure is the student
+          # credit: only the "gpt-5-mini" deployment, stopped at AZURE_MAX_USD_PER_RUN.
+          MAX_OPENROUTER_CALLS_PER_RUN: "30"
+          MAX_GEMINI_FLASH_CALLS_PER_RUN: "4"
+          MAX_GEMINI_LITE_CALLS_PER_RUN: "45"
+          MAX_GEMINI_LITE_FALLBACK_CALLS_PER_RUN: "20"
+          MAX_GEMINI_CRITIC_CALLS_PER_RUN: "4"
+          MAX_GROQ_CALLS_PER_RUN: "6"
+          MAX_AZURE_CALLS_PER_RUN: "6"
+          AZURE_MAX_USD_PER_RUN: "0.15"
+          MAX_EXA_SEARCHES_PER_RUN: "6"
+          MAX_MARKET_REQUESTS_PER_RUN: "24"
+          PROVIDER_LEDGER_FILE: ".provider_usage.json"
+      - name: Save provider usage ledger
+        if: always() && steps.guard.outputs.skip != 'true'
+        uses: actions/cache/save@v6
+        continue-on-error: true
+        with:
+          path: .provider_usage.json
+          key: provider-usage-${{ github.run_id }}-${{ github.run_attempt }}

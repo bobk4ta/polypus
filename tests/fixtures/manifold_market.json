@@ -1,0 +1,49 @@
+{
+  "id": "id-mc",
+  "question": "Which of these prices will NVIDIA stock close above before January 1, 2027?",
+  "outcomeType": "MULTIPLE_CHOICE",
+  "closeTime": 1798779599000,
+  "lastBetTime": 1794286342305,
+  "isResolved": false,
+  "volume": 2553.3239370037463,
+  "uniqueBettorCount": 22,
+  "url": "https://manifold.markets/Chimpy/which-of-these-prices-will-nvidia-n",
+  "shouldAnswersSumToOne": false,
+  "answers": [
+    {
+      "text": "$240 (USD)",
+      "probability": 0.18775897237820055,
+      "index": 0
+    },
+    {
+      "text": "$260 (USD)",
+      "probability": 0.04421397428313253,
+      "index": 1
+    },
+    {
+      "text": "$280 (USD)",
+      "probability": 0.05724306973479819,
+      "index": 2
+    },
+    {
+      "text": "$300 (USD)",
+      "probability": 0.05012834440575968,
+      "index": 3
+    },
+    {
+      "text": "$320 (USD)",
+      "probability": 0.03304673042580261,
+      "index": 4
+    },
+    {
+      "text": "$340 (USD)",
+      "probability": 0.01769197288373345,
+      "index": 5
+    },
+    {
+      "text": "$360 (USD)",
+      "probability": 0.013532300244894779,
+      "index": 6
+    }
+  ]
+}

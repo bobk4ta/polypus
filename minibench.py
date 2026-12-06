@@ -1,0 +1,628 @@
+"""
+Step 26: MiniBench (the $1k bot tournament of back-to-back two-week rounds; the slug
+"minibench" is always the active round). Standard library only, so the cheap check
+(minibench_check.py) runs on the runner's own python3 before uv or any dependency is
+installed; main.py's MiniBench path uses the same functions.
+
+FutureEval human-in-the-loop rules this module helps enforce:
+- Nothing from an open or upcoming MiniBench question may be read, printed or logged
+  except counts, post ids, timings and error types. SafeLog refuses any other value.
+- One forecast per question: selection only takes open questions without this bot's
+  forecast (`has_my_forecast`); there are no updates on MiniBench.
+
+Numbers measured on 2026-12-01 (metadata of the closed rounds minibench-2026-09-21 ...
+-11-16 and the closed part of the active round): 60 questions a round, all single
+questions (binary, numeric, discrete, multiple choice), every one open exactly 3 hours,
+rounds start on a Monday around 00:00 UTC, about two thirds of the questions open on the
+first day and all within 7 days, up to 15 open at once.
+"""
+from __future__ import annotations
+
+import json
+import math
+import os
+import re
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from dataclasses import dataclass, field
+from datetime import datetime, time as dtime, timedelta, timezone
+from typing import Any, Callable, Iterable, Mapping
+from zoneinfo import ZoneInfo
+
+SOFIA = ZoneInfo("Europe/Sofia")
+PACIFIC = ZoneInfo("America/Los_Angeles")
+
+TARGETS = ("minibench", "bot-testing-area")
+
+# ---------------------------------------------------------------- the Cup comes first
+
+# The daily Cup run starts at 09:07 Sofia time (cron-job.org). No MiniBench run starts in
+# this window, and a run already going takes no new question in it.
+CUP_BLOCK_START = dtime(8, 50)
+CUP_BLOCK_END = dtime(9, 40)
+CUP_WORKFLOW = "run_bot_on_metaculus_cup.yaml"
+FINISHED_RUN_STATUSES = ("completed",)
+
+
+def in_cup_block(now: datetime) -> bool:
+    local = now.astimezone(SOFIA).time()
+    return CUP_BLOCK_START <= local < CUP_BLOCK_END
+
+
+def cup_run_active(runs: Iterable[Mapping[str, Any]]) -> bool:
+    """Any Cup run in this list (the workflow's most recent runs) queued, waiting or in progress."""
+    return any(run.get("status") not in FINISHED_RUN_STATUSES for run in runs)
+
+
+# ---------------------------------------------------------------- Actions minutes
+
+# Private repo on GitHub Free: 2,000 minutes a month, each job billed in whole minutes, no
+# payment method (running out would stop the Cup too). The owner's ceiling is 1,600.
+MONTH_MINUTES_LIMIT = 1600
+# Per day still to come in the month (today included): the Cup's daily run (6.6 min on
+# average since 2026-11-17, 14 at most; November: 61 runs, about 205 billed minutes) plus the
+# late GitHub backup (a 1-minute no-op). The reserve is a monthly sum, so the average counts.
+CUP_RESERVE_PER_DAY = 10
+# Test Bot runs and checks by hand in a month.
+OTHER_RESERVE = 30
+# A MiniBench run stops taking questions after this many minutes (the next check goes on).
+MAX_RUN_MINUTES = 45
+# A question is not started unless this much run time is left; also the shortest time to
+# its close for it to be started.
+QUESTION_MINUTES = 10
+QUESTION_MIN_TIME_TO_CLOSE = timedelta(minutes=12)
+
+
+def _parse_time(value: Any) -> datetime | None:
+    """ISO strings (question times) or Unix seconds (my_forecasts' start_time, as the API sends it)."""
+    if value is None or value == "":
+        return None
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return datetime.fromtimestamp(float(value), tz=timezone.utc)
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def billed_minutes(run: Mapping[str, Any], now: datetime) -> int:
+    """A run's minutes as billed (whole minutes, rounded up); skipped runs use no runner."""
+    if run.get("conclusion") == "skipped":
+        return 0
+    start = _parse_time(run.get("run_started_at") or run.get("created_at"))
+    if start is None:
+        return 0
+    end = now if run.get("status") != "completed" else (_parse_time(run.get("updated_at")) or now)
+    return max(1, math.ceil((end - start).total_seconds() / 60))
+
+
+def check_ticks(start: datetime, end: datetime) -> int:
+    """
+    Checks the cron-job.org schedule fires in [start, end): Sofia time, minute 45, every
+    hour on Monday and Tuesday, every even hour (00:45, 02:45, ...) Wednesday to Sunday.
+    """
+    count = 0
+    tick = start.astimezone(SOFIA).replace(minute=45, second=0, microsecond=0)
+    if tick < start:
+        tick += timedelta(hours=1)
+    while tick < end:
+        local = tick.astimezone(SOFIA)
+        if local.weekday() in (0, 1) or local.hour % 2 == 0:
+            count += 1
+        tick = (tick.astimezone(timezone.utc) + timedelta(hours=1)).astimezone(SOFIA).replace(minute=45)
+    return count
+
+
+def month_end(now: datetime) -> datetime:
+    first = now.astimezone(timezone.utc).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    return (first + timedelta(days=32)).replace(day=1)
+
+
+def forecasting_minutes_left(used_this_month: int, now: datetime) -> int:
+    """
+    Minutes MiniBench may still spend on forecasting this month: the ceiling, less what
+    every workflow of the repository has used, the Cup's reserve for each day left, the
+    other reserve and one minute for every check still to come.
+    """
+    end = month_end(now)
+    days_left = (end.date() - now.astimezone(timezone.utc).date()).days
+    reserve = CUP_RESERVE_PER_DAY * days_left + OTHER_RESERVE + check_ticks(now, end)
+    return MONTH_MINUTES_LIMIT - used_this_month - reserve
+
+
+# ---------------------------------------------------------------- quotas
+
+# MiniBench's share of each free quota per provider day: what is left after the Cup's own
+# per-day cap (providers.QUOTAS, unchanged), a reserve for the owner's other local use
+# of the same keys, and a margin (a second Cup run on one Pacific day, or a
+# lost ledger). Tests check these sums against providers.QUOTAS.
+SHARES: dict[str, int] = {
+    "gemini-3.6-flash": 10,  # 20 - Cup 5 - reserve 1 - margin 4
+    "gemini-3.8-flash": 9,  # 20 - Cup 6 - reserve 1 - margin 4
+    "gemini-3.5-flash-lite": 175,  # 500 - Cup 80 - reserve 200 - margin 45
+    "gemini-3.1-flash-lite": 240,  # 500 - Cup 40 - reserve 200 - margin 20
+    "openrouter": 12,  # 50 (whole account) - Cup 35 - margin 3 (failed requests count)
+    "groq-qwen3.8-27b": 8,  # tokens: 200K/day - Cup 12 x 7,500 - reserve 42,500 - 8 x 7,500 = 7,500 left
+    "azure-gpt-5-mini": 60,  # requests; the dollars below are what binds
+}
+# The day each quota resets in: Gemini at midnight Pacific (10:00 Sofia most of the year, so
+# a MiniBench run from then until the next morning shares a quota day with the 09:07 Cup
+# run), OpenRouter at 00:00 UTC (its API's "current UTC day"), Groq replenishes continuously
+# (counted per UTC day here), Azure is our own cap per UTC day.
+QUOTA_ZONES: dict[str, ZoneInfo] = {
+    "gemini-3.6-flash": PACIFIC,
+    "gemini-3.8-flash": PACIFIC,
+    "gemini-3.5-flash-lite": PACIFIC,
+    "gemini-3.1-flash-lite": PACIFIC,
+    "openrouter": ZoneInfo("UTC"),
+    "groq-qwen3.8-27b": ZoneInfo("UTC"),
+    "azure-gpt-5-mini": ZoneInfo("UTC"),
+}
+AZURE_USD_PER_RUN = 0.15
+AZURE_USD_PER_DAY = 0.50
+# Exa: $10 a month = 2,500 lite searches; the daily caps must fit together in a 31-day
+# month: 31 x (Cup 6 + reserve 59 + MiniBench 14) = 2,449.
+EXA_SEARCHES_PER_DAY = 14
+# Tavily: 1,000 credits a month (reset on the 1st): Cup 9 x 31 + reserve 8 x 31 = 527, and
+# about 20 for Test Bot runs; MiniBench gets 450.
+TAVILY_SEARCHES_PER_MONTH = 450
+
+# Stateless counting: what one posted MiniBench forecast is taken to have used. A forecast
+# does not say which models answered, so this counts every draft model as used once (an
+# overcount when a model was off, which only makes the share run out sooner); the ledger
+# (carried between runs in the Actions cache) counts retries, revisions and failed questions,
+# and the larger of the two is used.
+PER_FORECAST: dict[str, int] = {
+    "gemini-3.6-flash": 1,
+    "gemini-3.8-flash": 1,
+    "gemini-3.5-flash-lite": 4,
+    "gemini-3.1-flash-lite": 0,
+    "openrouter": 3,
+    "groq-qwen3.8-27b": 1,
+    "azure-gpt-5-mini": 1,
+}
+AZURE_USD_PER_FORECAST = 0.008
+EXA_PER_FORECAST = 2
+TAVILY_PER_FORECAST = 3
+
+
+def is_minibench_project(project: Mapping[str, Any] | None) -> bool:
+    """A MiniBench round: the active one ("minibench") or a past one ("minibench-YYYY-MM-DD")."""
+    slug = str((project or {}).get("slug") or "")
+    return slug == "minibench" or bool(re.fullmatch(r"minibench-\d{4}-\d{2}-\d{2}", slug))
+
+
+def _questions(post: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    if post.get("question"):
+        return [post["question"]]
+    group = post.get("group_of_questions") or {}
+    return list(group.get("questions") or [])
+
+
+def forecast_entries(question: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    mine = question.get("my_forecasts") or {}
+    history = mine.get("history") or []
+    if history:
+        return list(history)
+    return [mine["latest"]] if mine.get("latest") else []
+
+
+def has_my_forecast(question: Mapping[str, Any]) -> bool:
+    return bool(forecast_entries(question))
+
+
+def forecast_state_known(question: Mapping[str, Any]) -> bool:
+    """
+    Whether the listing told us this bot's forecasts on the question at all. The posts
+    listing fills `my_forecasts` only with `with_cp=true`; without it the field is null for
+    every question, forecast or not (checked live 2026-12-01). Unknown counts as "may be
+    forecast": such a question is never selected.
+    """
+    return isinstance(question.get("my_forecasts"), Mapping)
+
+
+def my_minibench_forecast_times(posts: Iterable[Mapping[str, Any]]) -> list[datetime]:
+    """When this bot forecast on MiniBench questions (any round), from a posts listing."""
+    times = []
+    for post in posts:
+        if not is_minibench_project((post.get("projects") or {}).get("default_project")):
+            continue
+        for question in _questions(post):
+            for entry in forecast_entries(question):
+                when = _parse_time(entry.get("start_time"))
+                if when is not None:
+                    times.append(when)
+    return times
+
+
+@dataclass
+class Usage:
+    """What MiniBench used so far in each provider day, counted from its forecasts."""
+
+    requests: dict[str, int]
+    azure_usd: float
+    exa_today: int
+    tavily_month: int
+    forecasts_today_utc: int
+
+
+def stateless_usage(times: Iterable[datetime], now: datetime) -> Usage:
+    times = list(times)
+
+    def same_day(when: datetime, zone: ZoneInfo) -> bool:
+        return when.astimezone(zone).date() == now.astimezone(zone).date()
+
+    requests = {
+        quota: PER_FORECAST[quota] * sum(1 for t in times if same_day(t, zone))
+        for quota, zone in QUOTA_ZONES.items()
+    }
+    utc_today = sum(1 for t in times if same_day(t, ZoneInfo("UTC")))
+    month = now.astimezone(timezone.utc).strftime("%Y-%m")
+    this_month = sum(1 for t in times if t.astimezone(timezone.utc).strftime("%Y-%m") == month)
+    return Usage(
+        requests=requests,
+        azure_usd=round(AZURE_USD_PER_FORECAST * utc_today, 6),
+        exa_today=EXA_PER_FORECAST * utc_today,
+        tavily_month=TAVILY_PER_FORECAST * this_month,
+        forecasts_today_utc=utc_today,
+    )
+
+
+def usage_window_start(now: datetime) -> datetime:
+    """Questions opened since then cover every forecast of this month and of every provider day now."""
+    month_start = now.astimezone(timezone.utc).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    return min(month_start, now - timedelta(hours=30))
+
+
+# ---------------------------------------------------------------- selection
+
+
+@dataclass(frozen=True)
+class OpenQuestion:
+    post_id: int
+    question_id: int
+    open_time: datetime | None
+    close_time: datetime
+    forecast: bool
+    known: bool = True  # False: the listing did not say whether this bot forecast it (never selected)
+
+
+def open_questions(posts: Iterable[Mapping[str, Any]], now: datetime) -> list[OpenQuestion]:
+    """Ids and times only (titles and texts are never read) of the open questions in a listing."""
+    found = []
+    for post in posts:
+        for question in _questions(post):
+            close = _parse_time(question.get("actual_close_time")) or _parse_time(question.get("scheduled_close_time"))
+            opened = _parse_time(question.get("open_time"))
+            if close is None or close <= now or (opened is not None and opened > now):
+                continue
+            found.append(
+                OpenQuestion(
+                    post_id=int(post["id"]),
+                    question_id=int(question["id"]),
+                    open_time=opened,
+                    close_time=close,
+                    forecast=has_my_forecast(question),
+                    known=forecast_state_known(question),
+                )
+            )
+    return found
+
+
+def to_forecast(questions: Iterable[OpenQuestion], now: datetime, skip: Iterable[int] = ()) -> list[OpenQuestion]:
+    """Open questions without this bot's forecast, closing soonest first; never one already forecast."""
+    skipped = set(skip)
+    # A post with a forecast on any of its questions is left out whole (MiniBench posts are single
+    # questions; a group post is never half-forecast and then forecast again).
+    forecast_posts = {q.post_id for q in questions if q.forecast or not q.known}
+    chosen: dict[int, OpenQuestion] = {}
+    for q in sorted(questions, key=lambda q: (q.close_time, q.post_id)):
+        if q.post_id in forecast_posts or q.post_id in skipped or q.post_id in chosen:
+            continue
+        if q.close_time - now >= QUESTION_MIN_TIME_TO_CLOSE:
+            chosen[q.post_id] = q
+    return list(chosen.values())
+
+
+# ---------------------------------------------------------------- content-free log
+
+_SAFE_STR = re.compile(r"[A-Za-z0-9_.:+\-]{1,64}")
+
+
+class UnsafeLogValue(ValueError):
+    """A value for the MiniBench log that is not a count, an id, a time or an error type."""
+
+
+def _safe_value(value: Any) -> str:
+    if isinstance(value, bool) or value is None:
+        return str(value).lower()
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        return f"{value:.4f}".rstrip("0").rstrip(".")
+    if isinstance(value, datetime):
+        return value.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    if isinstance(value, str):
+        if not _SAFE_STR.fullmatch(value):
+            raise UnsafeLogValue("a MiniBench log value must be one word: an id, a time or an error type")
+        return value
+    if isinstance(value, (list, tuple, set, frozenset)):
+        items = sorted(value) if isinstance(value, (set, frozenset)) else list(value)
+        return ",".join(_safe_value(item) for item in items) or "-"
+    if isinstance(value, Mapping):
+        return ",".join(f"{_safe_value(k)}:{_safe_value(v)}" for k, v in sorted(value.items())) or "-"
+    raise UnsafeLogValue(f"a MiniBench log value of type {type(value).__name__} is not allowed")
+
+
+def safe_line(event: str, **fields: Any) -> str:
+    """`event key=value ...` from counts, ids, times and error types only; anything else raises."""
+    parts = [_safe_value(event)] + [f"{_safe_value(key)}={_safe_value(value)}" for key, value in fields.items()]
+    return " ".join(parts)
+
+
+class SafeLog:
+    """
+    The MiniBench run's only output. In the workflow the run's stdout and stderr go to
+    /dev/null and file descriptor 3 is the step's log; these lines are written there (or
+    to MINIBENCH_SAFE_LOG, or kept in memory) and nowhere else.
+    """
+
+    def __init__(self, fd: int | None = None, path: str | None = None, clock: Callable[[], datetime] | None = None) -> None:
+        self.lines: list[str] = []
+        self._fd = fd
+        self._path = path
+        self._clock = clock or (lambda: datetime.now(timezone.utc))
+
+    @classmethod
+    def from_environment(cls) -> "SafeLog":
+        fd = None
+        try:
+            os.fstat(3)
+            fd = 3
+        except OSError:
+            pass
+        return cls(fd=fd, path=os.getenv("MINIBENCH_SAFE_LOG") or None)
+
+    def __call__(self, event: str, **fields: Any) -> str:
+        line = f"{_safe_value(self._clock())} {safe_line(event, **fields)}"
+        self.lines.append(line)
+        data = (line + "\n").encode()
+        if self._fd is not None:
+            try:
+                os.write(self._fd, data)
+            except OSError:
+                pass
+        if self._path:
+            with open(self._path, "ab") as f:
+                f.write(data)
+        return line
+
+
+# ---------------------------------------------------------------- run summary
+
+
+@dataclass
+class RunStats:
+    target: str = "minibench"
+    open_questions: int = 0
+    already_forecast: int = 0
+    state_unknown: int = 0
+    forecast_now: list[int] = field(default_factory=list)
+    postponed: list[int] = field(default_factory=list)
+    postponed_why: dict[str, int] = field(default_factory=dict)
+    failed: dict[str, int] = field(default_factory=dict)
+    failed_posts: list[int] = field(default_factory=list)
+    drafts_per_forecast: dict[int, int] = field(default_factory=dict)
+    critic_used: int = 0
+    comments_posted: int = 0
+    comments_pending: list[int] = field(default_factory=list)
+    pending_posted: int = 0
+    too_late: int = 0
+    azure_usd: float = 0.0
+    tavily: int = 0
+    exa: int = 0
+    market_requests: int = 0
+    llm_calls: int = 0
+    metaculus_requests: int = 0
+    minutes: float = 0.0
+    stopped: str = ""
+
+    def fail(self, error_type: str, post_id: int | None = None) -> None:
+        self.failed[error_type] = self.failed.get(error_type, 0) + 1
+        if post_id is not None:
+            self.failed_posts.append(post_id)
+
+    def postpone(self, why: str, post_ids: Iterable[int]) -> None:
+        ids = [p for p in post_ids if p not in self.postponed]
+        self.postponed += ids
+        self.postponed_why[why] = self.postponed_why.get(why, 0) + len(ids)
+
+    def markdown(self) -> str:
+        """The job summary: counts, post ids, timings and error types; no question content."""
+        lines = [
+            f"### MiniBench run ({_safe_value(self.target)})",
+            f"- Questions open: {self.open_questions}; already forecast by this bot: {self.already_forecast}"
+            + (f"; forecast state not given by the listing (left alone): {self.state_unknown}" if self.state_unknown else ""),
+            f"- Forecast now: {len(self.forecast_now)} (posts {_safe_value(self.forecast_now)})",
+            f"- Postponed: {len(self.postponed)} (posts {_safe_value(self.postponed)}; why {_safe_value(self.postponed_why)})",
+            f"- Too close to their close to start: {self.too_late}",
+            f"- Failed: {sum(self.failed.values())} by error type {_safe_value(self.failed)} (posts {_safe_value(self.failed_posts)})",
+            f"- Drafts per forecast (drafts:forecasts): {_safe_value(self.drafts_per_forecast)}; critic used on {self.critic_used}",
+            f"- Private comments posted: {self.comments_posted}; pending (forecast without comment yet): "
+            f"{len(self.comments_pending)} (posts {_safe_value(self.comments_pending)}); pending ones posted now: {self.pending_posted}",
+            f"- Azure: ${self.azure_usd:.4f}; searches: Tavily {self.tavily}, Exa {self.exa}, market APIs {self.market_requests}",
+            f"- LLM calls: {self.llm_calls}; Metaculus requests: {self.metaculus_requests}; minutes: {self.minutes:.1f}",
+            f"- Stopped: {_safe_value(self.stopped or 'nothing-left')}",
+        ]
+        return "\n".join(lines) + "\n"
+
+
+# ---------------------------------------------------------------- HTTP for the cheap check
+
+
+class HttpFailure(Exception):
+    def __init__(self, kind: str) -> None:
+        super().__init__(kind)
+        self.kind = kind
+
+
+def http_json(url: str, headers: Mapping[str, str], timeout: float = 30.0) -> Any:
+    """One GET; errors become an HttpFailure whose kind is only a status code or class name."""
+    request = urllib.request.Request(url, headers=dict(headers), method="GET")
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        raise HttpFailure(f"HTTP{e.code}") from None
+    except (urllib.error.URLError, TimeoutError, OSError) as e:
+        raise HttpFailure(e.__class__.__name__) from None
+    except ValueError:
+        raise HttpFailure("InvalidJSON") from None
+
+
+class Metaculus:
+    """GETs only, at least 3.5 s apart, stop on a 429, at most `max_requests` (the cheap check)."""
+
+    def __init__(self, token: str, base: str = "https://www.metaculus.com/api", max_requests: int = 8,
+                 get: Callable[[str, Mapping[str, str]], Any] = http_json, sleep: Callable[[float], None] = time.sleep) -> None:
+        self._headers = {"Authorization": f"Token {token}", "Accept": "application/json",
+                         "User-Agent": "polypus-metaculus-bot/minibench-check"}
+        self.base = base.rstrip("/")
+        self.max_requests = max_requests
+        self.requests = 0
+        self._last = 0.0
+        self._get = get
+        self._sleep = sleep
+
+    def get(self, path: str, params: Mapping[str, Any] | None = None) -> Any:
+        if self.requests >= self.max_requests:
+            raise HttpFailure("RequestCap")
+        wait = self._last + 3.5 - time.monotonic()
+        if wait > 0 and self.requests:
+            self._sleep(wait)
+        self.requests += 1
+        self._last = time.monotonic()
+        query = urllib.parse.urlencode(params or {}, doseq=True)
+        return self._get(f"{self.base}{path}{'?' + query if query else ''}", self._headers)
+
+    def open_posts(self, target: str, pages: int = 3) -> list[Mapping[str, Any]]:
+        posts: list[Mapping[str, Any]] = []
+        for page in range(pages):
+            # with_cp=true: without it the listing leaves my_forecasts null (this bot's own forecasts).
+            data = self.get("/posts/", {"tournaments": target, "statuses": "open", "limit": 100, "offset": len(posts),
+                                        "with_cp": "true"})
+            results = data.get("results") or []
+            posts += results
+            if not results or not data.get("next"):
+                break
+        return posts
+
+
+class GitHub:
+    def __init__(self, token: str, repo: str, get: Callable[[str, Mapping[str, str]], Any] = http_json) -> None:
+        self.repo = repo
+        self._headers = {"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json",
+                         "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "polypus-minibench-check"}
+        self._get = get
+
+    def cup_runs(self) -> list[Mapping[str, Any]]:
+        url = f"https://api.github.com/repos/{self.repo}/actions/workflows/{CUP_WORKFLOW}/runs?per_page=10"
+        return list(self._get(url, self._headers).get("workflow_runs") or [])
+
+    def month_runs(self, now: datetime, max_pages: int = 12) -> list[Mapping[str, Any]]:
+        since = now.astimezone(timezone.utc).strftime("%Y-%m-01")
+        runs: list[Mapping[str, Any]] = []
+        for page in range(1, max_pages + 1):
+            url = (f"https://api.github.com/repos/{self.repo}/actions/runs?per_page=100&page={page}"
+                   f"&created=%3E%3D{since}")
+            batch = list(self._get(url, self._headers).get("workflow_runs") or [])
+            runs += batch
+            if len(batch) < 100:
+                break
+        return runs
+
+
+# ---------------------------------------------------------------- small state files (Actions cache)
+
+
+def _atomic_write(path: str, data: Any) -> None:
+    tmp = f"{path}.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(data, f, sort_keys=True)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def _load(path: str | None) -> dict[str, Any]:
+    if not path or not os.path.exists(path):
+        return {}
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+class SearchLedger:
+    """MiniBench's Exa searches per UTC day and Tavily searches per month (counts only)."""
+
+    def __init__(self, path: str | None) -> None:
+        self.path = path
+        data = _load(path)
+        self.exa: dict[str, int] = {k: int(v) for k, v in (data.get("exa") or {}).items()}
+        self.tavily: dict[str, int] = {k: int(v) for k, v in (data.get("tavily") or {}).items()}
+
+    @staticmethod
+    def _day(now: datetime) -> str:
+        return now.astimezone(timezone.utc).strftime("%Y-%m-%d")
+
+    @staticmethod
+    def _month(now: datetime) -> str:
+        return now.astimezone(timezone.utc).strftime("%Y-%m")
+
+    def exa_today(self, now: datetime) -> int:
+        return self.exa.get(self._day(now), 0)
+
+    def tavily_month(self, now: datetime) -> int:
+        return self.tavily.get(self._month(now), 0)
+
+    def add(self, now: datetime, exa: int, tavily: int) -> None:
+        if exa:
+            self.exa[self._day(now)] = self.exa_today(now) + exa
+        if tavily:
+            self.tavily[self._month(now)] = self.tavily_month(now) + tavily
+        keep = self._day(now - timedelta(days=3))
+        self.exa = {k: v for k, v in self.exa.items() if k >= keep}
+        self.tavily = {k: v for k, v in self.tavily.items() if k >= self._month(now - timedelta(days=40))}
+        if self.path:
+            _atomic_write(self.path, {"exa": self.exa, "tavily": self.tavily})
+
+
+class PendingComments:
+    """
+    A forecast whose private comment could not be posted after every retry keeps its
+    comment here (Actions cache only; never printed or logged) until a later run posts it.
+    """
+
+    def __init__(self, path: str | None) -> None:
+        self.path = path
+        self.items: dict[str, dict[str, Any]] = {
+            k: v for k, v in _load(path).items() if isinstance(v, dict) and isinstance(v.get("text"), str)
+        }
+
+    def add(self, post_id: int, question_id: int | None, text: str, now: datetime) -> None:
+        self.items[str(post_id)] = {"question_id": question_id, "text": text, "since": now.isoformat()}
+        self.save()
+
+    def remove(self, post_id: int) -> None:
+        self.items.pop(str(post_id), None)
+        self.save()
+
+    def save(self) -> None:
+        if self.path:
+            _atomic_write(self.path, self.items)
