@@ -137,6 +137,8 @@ class FakeBot:
         self.draft_counts: dict = {}
         self.draft_providers: dict = {}
         self.draft_failures: dict = {}
+        self.draft_targets: dict = {}
+        self.minibench_outlook = None
         self.critique_log: list = []
         self.minibench_target = None
         self.minibench_project = None
@@ -172,6 +174,13 @@ class FakeWorld:
         self.bot_outcomes: dict[int, object] = {}
         self.requests: list[tuple[str, str]] = []
         self.usage_posts: list[dict] = []
+        self.round_extra: list[dict] = []  # step 30: the round's closed posts, besides the open ones
+        self.round_error: BaseException | None = None
+
+    def round_listing(self) -> list[dict]:
+        if self.round_error is not None:
+            raise self.round_error
+        return self.listing() + copy.deepcopy(self.round_extra)
 
     def listing(self) -> list[dict]:
         out = []
@@ -192,6 +201,9 @@ class FakeWorld:
         if path == "/posts/" and params and "forecaster_id" in params:
             assert params.get("with_cp") == "true"
             return {"results": self.usage_posts, "next": None}
+        if path == "/posts/" and params and isinstance(params.get("statuses"), list):
+            # Step 30: the round's timing (open, closed and resolved questions), ids and times only.
+            return {"results": self.round_listing(), "next": None}
         if path == "/posts/":
             assert params.get("with_cp") == "true", "my_forecasts is null without with_cp"
             return {"results": self.listing(), "next": None}
@@ -631,13 +643,13 @@ class QuotaTest(unittest.TestCase):
                 if quota.free_per_day is None or name.startswith("groq"):
                     continue
                 self.assertLessEqual(share + quota.per_day + reserve_requests[name], quota.free_per_day)
-        # Groq: tokens a day (200K): the Cup's 12 requests at 7,500 tokens, MiniBench's token share, a margin
-        # of one request, the reserve 42,500. (Step 29: MiniBench's share is in tokens.)
+        # Groq: tokens a day (200K): the Cup's 12 requests at 7,500 tokens, MiniBench's token share and a margin
+        # of one request (step 30: the owner's other local use, 42,500 before, is over, so MiniBench has it).
         groq = providers.MODELS[providers.GROQ_QWEN]
         per_request = groq.max_input_tokens + groq.max_output_tokens
         self.assertEqual(per_request, minibench.GROQ_TOKENS_PER_DRAFT_WORST)
         self.assertLessEqual(providers.QUOTAS["groq-qwen3.8-27b"].per_day * per_request + minibench.GROQ_TOKENS_PER_DAY
-                             + per_request + 42_500, 200_000)
+                             + per_request, 200_000)
         self.assertLessEqual(providers.QUOTAS["groq-qwen3.8-27b"].per_day + minibench.SHARES["groq-qwen3.8-27b"], 1000)
         # Exa and Tavily, with the Cup's caps read from its workflow and the reserve.
         caps = cup_caps

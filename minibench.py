@@ -150,12 +150,16 @@ SHARES: dict[str, int] = {
 }
 # Groq qwen3.8-27b, free: 30 requests and 8,000 tokens a minute, 1,000 requests and 200,000 tokens
 # a day (console.groq.com/docs/rate-limits, read 2026-12-06): the tokens a day bind long before the
-# 1,000 requests. 200,000 - Cup 12 x 7,500 (its day cap at the worst case) - reserve 42,500
-# - margin 7,500 = 60,000. Counted from the tokens Groq reports; a call is sent only if its worst
-# case (estimated prompt + 3,200 output tokens) still fits. Pacing stays one request a minute
-# (8,000 tokens a minute, a request up to 7,500).
-GROQ_TOKENS_PER_DAY = 60_000
+# 1,000 requests. Step 30: 200,000 - Cup 12 x 7,500 (its day cap at the worst case) - margin 7,500
+# = 102,500 (step 29's 60,000 also left 42,500 tokens for the owner's other local use of the same
+# key; that use is over and its allowance is 0 now). Counted from the tokens Groq reports; a call
+# is sent only if its worst case (estimated prompt + 3,200 output tokens) still fits. Pacing stays one
+# request a minute (8,000 tokens a minute, a request up to 7,500).
+GROQ_TOKENS_PER_DAY = 102_500
 GROQ_TOKENS_PER_DRAFT_WORST = 7_500
+# What a draft is taken to use when the room in the tokens is counted (measured: 3,367 on 2026-12-06;
+# the simulation of step 29 used 5,000). Tokens are settled to the actual use after each call.
+GROQ_TOKENS_PER_DRAFT_EXPECTED = 5_000
 # The day each quota resets in: Gemini at midnight Pacific (10:00 Sofia most of the year, so
 # a MiniBench run from then until the next morning shares a quota day with the 09:07 Cup
 # run), OpenRouter at 00:00 UTC (its API's "current UTC day"), Groq replenishes continuously
@@ -204,12 +208,18 @@ GROQ_TOKENS_PER_FORECAST = GROQ_TOKENS_PER_DRAFT_WORST
 # round's first day (about 40) four drafts, so a question takes no more than it needs and the
 # shares reach as many questions as possible. Models are chosen one per provider first, the
 # provider with the most room in its share first, then a second model of a provider with room.
+# Step 30: the target is 4 (DRAFT_TARGET) while the shares cover every question still to forecast
+# in their day at 4 drafts (`draft_target`), otherwise 2 (DRAFT_TARGET_LOW).
 DRAFT_TARGET = 4
+DRAFT_TARGET_LOW = 2
 # What one draft is taken to cost when the room in a share is counted.
 AZURE_USD_PER_DRAFT = 0.006  # measured: 3 Cup drafts $0.0168 (2026-12-06)
 # The Azure critic (the fallback when Gemini 3.8 Flash's share is used) runs only if this much of
 # Azure's day stays free for drafts after its worst case: drafts come first.
 AZURE_DRAFT_RESERVE_USD = 0.10
+# Azure as the critic: measured $0.0062-0.0063 (step 15); its worst case, as the simulations assume.
+AZURE_USD_PER_CRITIC = 0.0065
+AZURE_CRITIC_WORST_USD = 0.035
 
 
 def plan_drafts(candidates: Iterable[tuple[str, str, str]], room: Mapping[str, float],
@@ -238,6 +248,96 @@ def plan_drafts(candidates: Iterable[tuple[str, str, str]], room: Mapping[str, f
             providers_used.add(provider)
             left[quota] -= 1
     return [model for _, model in sorted(chosen)]
+
+
+# ---------------------------------------------------------------- how many questions are still to come (step 30)
+
+# Measured on the five closed rounds (ids and times only): every round has 60
+# questions, each open for 3 h. Share of a round's questions opened by 0, 6, 12, ... hours after its
+# first opening (mean of the five rounds; the first opening was Monday 00:04-00:45 UTC in all five).
+ROUND_QUESTIONS = 60
+ROUND_OPEN_PROFILE_STEP_HOURS = 6
+ROUND_OPEN_PROFILE: tuple[float, ...] = (
+    0.017, 0.220, 0.410, 0.593, 0.713, 0.793, 0.850, 0.913, 0.940, 0.953, 0.963, 0.970, 0.987, 1.0,
+)  # 0 h ... 72 h, then 78 h (the last straggler of a round came 184 h after the first opening)
+
+
+def round_opened_fraction(hours: float) -> float:
+    """Share of a round's questions opened `hours` after the first one (linear between the 6-hour points)."""
+    if hours <= 0:
+        return ROUND_OPEN_PROFILE[0]
+    position = hours / ROUND_OPEN_PROFILE_STEP_HOURS
+    index = int(position)
+    if index >= len(ROUND_OPEN_PROFILE) - 1:
+        return 1.0
+    low, high = ROUND_OPEN_PROFILE[index], ROUND_OPEN_PROFILE[index + 1]
+    return low + (high - low) * (position - index)
+
+
+def quota_day_end(now: datetime, zone: ZoneInfo) -> datetime:
+    """The next midnight in the quota's own time zone (UTC for OpenRouter, Groq and Azure; Pacific for Gemini)."""
+    local = now.astimezone(zone)
+    tomorrow = datetime.combine(local.date() + timedelta(days=1), dtime(0, 0), tzinfo=zone)
+    return tomorrow.astimezone(timezone.utc)
+
+
+def expected_openings(now: datetime, end: datetime, first_open: datetime | None, opened: int,
+                      total: int | None = None) -> float:
+    """
+    Questions of the round expected to open between `now` and `end`: what the round has opened by `end`
+    by the measured profile (total x share), less what it has opened so far; at most what is left of
+    the round's `total`. With no first opening known (the round could not be read), every question
+    of the round not yet seen is expected: the pessimistic answer, which gives fewer drafts.
+    """
+    total = ROUND_QUESTIONS if total is None else total
+    left = max(0, total - opened)
+    if first_open is None:
+        return float(left)
+    by_end = total * round_opened_fraction((end - first_open).total_seconds() / 3600)
+    return float(min(left, max(0.0, by_end - opened)))
+
+
+@dataclass(frozen=True)
+class Outlook:
+    """
+    What the run knows about the questions still to forecast, set before each question: `todo` open
+    questions without a forecast (the one about to start included), `opened` questions the round has
+    opened so far, the time of its first opening and whether it has a measured timing at all (the
+    MiniBench round; bot-testing-area has none and expects no more questions).
+    """
+
+    todo: int
+    now: datetime
+    opened: int = 0
+    first_open: datetime | None = None
+    expects_more: bool = True
+
+    def remaining(self, zone: ZoneInfo) -> float:
+        """Questions still to forecast before the quota day in `zone` ends."""
+        if not self.expects_more:
+            return float(self.todo)
+        return self.todo + expected_openings(self.now, quota_day_end(self.now, zone), self.first_open, self.opened)
+
+
+def draft_target(candidates: Iterable[tuple[str, str, str]], day_room: Mapping[str, float],
+                 remaining: Mapping[str, float]) -> int:
+    """
+    Drafts for the next question: DRAFT_TARGET while every share still covers the questions left in its
+    day at that many drafts, otherwise DRAFT_TARGET_LOW. `candidates` as for plan_drafts; `day_room` is
+    what is left of each quota's share today in drafts (the per-run caps are not counted: a later run
+    has its own); `remaining` the questions still to forecast before each quota's day ends, this one
+    included. Two providers on as many questions as possible come before four drafts on a few.
+    """
+    candidates = list(candidates)
+    plan = plan_drafts(candidates, day_room, target=DRAFT_TARGET)
+    per_quota: dict[str, int] = {}
+    for model in plan:
+        quota = next(q for m, _, q in candidates if m == model)
+        per_quota[quota] = per_quota.get(quota, 0) + 1
+    for quota, drafts in per_quota.items():
+        if day_room.get(quota, 0.0) + 1e-9 < drafts * remaining.get(quota, 1.0):
+            return DRAFT_TARGET_LOW
+    return DRAFT_TARGET
 
 
 def is_minibench_project(project: Mapping[str, Any] | None) -> bool:
@@ -537,6 +637,7 @@ class RunStats:
     failed_posts: list[int] = field(default_factory=list)
     drafts_per_forecast: dict[int, int] = field(default_factory=dict)
     drafts_by_provider: dict[str, int] = field(default_factory=dict)
+    draft_targets: dict[int, int] = field(default_factory=dict)  # step 30: draft target -> forecasts
     critic_used: int = 0
     comments_posted: int = 0
     comments_pending: list[int] = field(default_factory=list)
@@ -573,6 +674,7 @@ class RunStats:
             f"- Failed: {sum(self.failed.values())} by error type {_safe_value(self.failed)} (posts {_safe_value(self.failed_posts)})",
             f"- Drafts per forecast (drafts:forecasts): {_safe_value(self.drafts_per_forecast)}; critic used on {self.critic_used}",
             f"- Drafts by provider (all forecasts): {_safe_value(self.drafts_by_provider)}",
+            f"- Draft target chosen (target:forecasts): {_safe_value(self.draft_targets)}",
             f"- Private comments posted: {self.comments_posted}; pending (forecast without comment yet): "
             f"{len(self.comments_pending)} (posts {_safe_value(self.comments_pending)}); pending ones posted now: {self.pending_posted}",
             f"- Azure: ${self.azure_usd:.4f}; searches: Tavily {self.tavily}, Exa {self.exa}, market APIs {self.market_requests}",

@@ -1172,6 +1172,9 @@ class polypus(ForecastBot):  # noqa: N801
     # draft is enough to post (when a model's share is used up the question goes on without it).
     minibench_target: str | None = None
     minibench_project: int | None = None
+    # Step 30, set by run_minibench before each question: the questions still to forecast (open now and
+    # expected to open), from which the number of drafts is chosen (minibench.draft_target).
+    minibench_outlook: "minibench.Outlook | None" = None
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
@@ -1197,6 +1200,7 @@ class polypus(ForecastBot):  # noqa: N801
         self.draft_providers: dict[str, dict[str, int]] = {}
         self.draft_failures: dict[str, dict[str, int]] = {}
         self._planned_drafts: dict[str, int] = {}
+        self.draft_targets: dict[str, int] = {}  # step 30: the draft target chosen for each MiniBench question
         self._vote_weights: dict[str, list[int]] = {}
         # Every question's record, in order, for the job summary.
         self.critique_log: list[CritiqueRecord] = []
@@ -1269,7 +1273,15 @@ class polypus(ForecastBot):  # noqa: N801
             for model in self.ensemble_models
             if registry.unavailable_reason(registry_name(model)) is None
         ]
-        planned = minibench.plan_drafts(candidates, minibench_room(registry))
+        target = minibench.DRAFT_TARGET
+        if self.minibench_outlook is not None:
+            # Step 30: 4 drafts while the shares cover every question still to forecast in their day at 4, else 2.
+            target = minibench.draft_target(
+                candidates, minibench_day_room(registry, self.minibench_outlook),
+                {quota: self.minibench_outlook.remaining(minibench.QUOTA_ZONES[quota]) for _, _, quota in candidates},
+            )
+        self.draft_targets[question.page_url] = target
+        planned = minibench.plan_drafts(candidates, minibench_room(registry), target=target)
         self._planned_drafts[question.page_url] = len(planned)
         return planned
 
@@ -3333,21 +3345,50 @@ def configure_minibench_quotas(
     )
 
 
-def minibench_room(registry: providers.ProviderRegistry) -> dict[str, float]:
-    """How many more drafts each quota's MiniBench share allows (step 29; for minibench.plan_drafts)."""
+def minibench_room(registry: providers.ProviderRegistry, per_run: bool = True) -> dict[str, float]:
+    """
+    How many more drafts each quota's MiniBench share allows (step 29; for minibench.plan_drafts).
+    `per_run` False leaves out the run's own caps (the day's room, which a later run can still use).
+    Groq's tokens count at what a draft is expected to use (settled to the real tokens after each call),
+    and none at all while a draft's worst case would not fit.
+    """
     room: dict[str, float] = {}
     for name, quota in providers.QUOTAS.items():
         if quota.provider == "azure":
-            usd = registry.azure_usd_cap - registry.azure_usd
+            usd = registry.azure_usd_cap - registry.azure_usd if per_run else float("inf")
             if registry.azure_usd_day_cap is not None:
                 usd = min(usd, registry.azure_usd_day_cap - registry.azure_day_usd())
             room[name] = max(0.0, usd) / minibench.AZURE_USD_PER_DRAFT
             continue
-        left = min(registry.day_cap(quota) - registry.day_used(quota), registry.per_run[name] - registry.calls[name])
+        left = registry.day_cap(quota) - registry.day_used(quota)
+        if per_run:
+            left = min(left, registry.per_run[name] - registry.calls[name])
         if name in registry.day_token_caps:
             tokens = registry.day_token_caps[name] - registry.day_tokens_used(quota)
-            left = min(left, tokens // minibench.GROQ_TOKENS_PER_DRAFT_WORST)
+            fits = 0 if tokens < minibench.GROQ_TOKENS_PER_DRAFT_WORST else (
+                1 + (tokens - minibench.GROQ_TOKENS_PER_DRAFT_WORST) // minibench.GROQ_TOKENS_PER_DRAFT_EXPECTED
+            )
+            left = min(left, fits)
         room[name] = float(max(0, left))
+    return room
+
+
+def minibench_day_room(registry: providers.ProviderRegistry, outlook: minibench.Outlook) -> dict[str, float]:
+    """
+    The room in each share for the rest of its day, in drafts, to set against the questions still to
+    forecast (step 30). Azure's dollars also pay the critic when Gemini 3.8 Flash's share is used up,
+    but the critic only runs while the draft reserve stays free (minibench_azure_critic_refusal).
+    """
+    room = minibench_room(registry, per_run=False)
+    azure = next((name for name, quota in providers.QUOTAS.items() if quota.provider == "azure"), None)
+    if azure is not None and registry.azure_usd_day_cap is not None:
+        usd = max(0.0, registry.azure_usd_day_cap - registry.azure_day_usd())
+        critic_quota = providers.QUOTAS["gemini-3.8-flash"]
+        critic_left = max(0, registry.day_cap(critic_quota) - registry.day_used(critic_quota))
+        without_gemini = max(0.0, outlook.remaining(minibench.QUOTA_ZONES[azure]) - critic_left)
+        critic_usd = min(without_gemini * minibench.AZURE_USD_PER_CRITIC,
+                         max(0.0, usd - minibench.AZURE_DRAFT_RESERVE_USD - minibench.AZURE_CRITIC_WORST_USD))
+        room[azure] = max(0.0, usd - critic_usd) / minibench.AZURE_USD_PER_DRAFT
     return room
 
 
@@ -3402,6 +3443,31 @@ def _cup_run_active() -> bool | None:
         return True  # can't tell: take no new question
 
 
+def minibench_round_timing(client: MetaculusClient, target: str, max_pages: int = 3) -> dict[int, datetime | None]:
+    """
+    Post id -> opening time of every question the round has opened so far (open, closed and resolved), from one
+    listing; ids and times only. Used to tell how many questions are still to come (minibench.expected_openings).
+    """
+    seen: dict[int, datetime | None] = {}
+    posts: list[dict] = []
+    for _ in range(max_pages):
+        data = _metaculus_get(
+            client, "/posts/",
+            {"tournaments": target, "statuses": ["open", "closed", "resolved"], "limit": 100, "offset": len(posts)},
+        )
+        results = data.get("results") or []
+        posts += results
+        if not results or not data.get("next"):
+            break
+    for post in posts:
+        for question in minibench._questions(post):
+            seen[int(post["id"])] = min(
+                (t for t in (seen.get(int(post["id"])), minibench._parse_time(question.get("open_time"))) if t is not None),
+                default=None,
+            )
+    return seen
+
+
 async def run_minibench(
     bot: polypus,
     client: MetaculusClient,
@@ -3453,6 +3519,19 @@ async def run_minibench(
     used, left = minibench_shares(guards.providers, guards, counted)
     log("shares-start", used=used, left=left)
 
+    # Step 30: how many questions the round has opened and when it began, for the number of drafts.
+    seen: dict[int, datetime | None] = {}
+    timing_known = False
+    if target == MINIBENCH_SLUG:
+        try:
+            seen = minibench_round_timing(client, target)
+            timing_known = bool(seen)
+        except (Exception, MetaculusRateLimited) as e:
+            log("round-timing", ok=False, error=_error_type(e))
+        else:
+            log("round-timing", ok=timing_known, opened=len(seen),
+                first_open=min((t for t in seen.values() if t is not None), default=None) or "-")
+
     tried: set[int] = set()
     while True:
         elapsed = (clock() - started) / 60
@@ -3499,6 +3578,8 @@ async def run_minibench(
             bot.minibench_project = next(iter(projects), bot.minibench_project)
         current = now()
         questions = minibench.open_questions(posts, current)
+        for q in questions:
+            seen[q.post_id] = q.open_time or seen.get(q.post_id)
         stats.open_questions = max(stats.open_questions, len(questions))
         stats.already_forecast = sum(1 for q in questions if q.forecast)
         stats.state_unknown = sum(1 for q in questions if not q.known)
@@ -3517,7 +3598,14 @@ async def run_minibench(
         tried.add(pick.post_id)
         q_started = clock()
         exa_before, tavily_before = guards.exa_searches, guards.tavily_searches
-        log("question-start", post=pick.post_id, closes=pick.close_time)
+        # Before each question: those left to forecast (open now) and, with the round's timing, those to come.
+        # No known first opening (listing failed): all the round's questions not yet seen count as to come.
+        first_open = min((t for t in seen.values() if t is not None), default=None) if timing_known else None
+        bot.minibench_outlook = minibench.Outlook(
+            todo=len(todo), now=current, opened=len(seen), first_open=first_open,
+            expects_more=target == MINIBENCH_SLUG,
+        )
+        log("question-start", post=pick.post_id, closes=pick.close_time, todo=len(todo), opened=len(seen))
         try:
             question = client.get_question_by_post_id(pick.post_id)
             if question.already_forecasted:
@@ -3553,6 +3641,9 @@ async def run_minibench(
         for provider, count in by_provider.items():
             stats.drafts_by_provider[provider] = stats.drafts_by_provider.get(provider, 0) + count
         stats.drafts_per_forecast[drafts] = stats.drafts_per_forecast.get(drafts, 0) + 1
+        draft_target = bot.draft_targets.get(question.page_url)
+        if draft_target is not None:
+            stats.draft_targets[draft_target] = stats.draft_targets.get(draft_target, 0) + 1
         record = next((r for r in reversed(bot.critique_log) if r.page_url == question.page_url), None)
         stats.critic_used += int(bool(record is not None and record.critic))
         stats.forecast_now.append(pick.post_id)
@@ -3560,7 +3651,7 @@ async def run_minibench(
             stats.comments_posted += 1
         else:
             stats.comments_pending.append(pick.post_id)
-        log("question-done", post=pick.post_id, drafts=drafts, by_provider=by_provider,
+        log("question-done", post=pick.post_id, drafts=drafts, target=draft_target or 0, by_provider=by_provider,
             failed_by_provider=failed_by_provider, comment=published,
             minutes=round((clock() - q_started) / 60, 2))
 

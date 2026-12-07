@@ -299,8 +299,10 @@ class WholeRunTest(unittest.TestCase):
         self.fake = FakeProviders()
         self.posted: list[int] = []
 
+    round_error: BaseException | None = None  # step 30: make the round-timing listing fail
+
     def run_round(self, posts: list[dict], forecasts_today: list[tuple[int, datetime]], ledger=None, fail=(),
-                  openrouter_off: bool = False):
+                  openrouter_off: bool = False, round_total: int | None = None):
         self.fake.fail = set(fail)
         bot, guards = build_bot(self.fake, ledger=ledger or ledger_with(), forecasts=[])
         if openrouter_off:  # offline, OpenRouter (litellm) can only fail; keep it out of the plan
@@ -315,6 +317,8 @@ class WholeRunTest(unittest.TestCase):
                 return {"id": 7}
             if path == "/posts/" and "forecaster_id" in (params or {}):
                 return mine
+            if path == "/posts/" and isinstance((params or {}).get("statuses"), list) and self.round_error is not None:
+                raise self.round_error
             if path == "/posts/":
                 return {"results": [p for p in posts if p["id"] not in self.posted], "next": None}
             raise AssertionError(path)
@@ -329,7 +333,10 @@ class WholeRunTest(unittest.TestCase):
 
         log = minibench.SafeLog(clock=lambda: NOW)
         clock = iter(range(0, 10_000, 60))
-        with mock.patch.object(main, "_metaculus_get", get), mock.patch.object(main, "publish_minibench_forecast", publish):
+        # Step 30: these tests are about the plan's models and failures, not the adaptive target: the round
+        # is taken to be just these questions, so nothing more is expected to open and 4 drafts are chosen.
+        with mock.patch.object(main, "_metaculus_get", get), mock.patch.object(main, "publish_minibench_forecast", publish), \
+                mock.patch.object(minibench, "ROUND_QUESTIONS", len(posts) if round_total is None else round_total):
             stats = asyncio.run(main.run_minibench(
                 bot, Client(), guards, "minibench", 45, log, minibench.PendingComments(None),
                 minibench.SearchLedger(None), now=lambda: NOW, clock=lambda: float(next(clock)),
@@ -345,8 +352,8 @@ class WholeRunTest(unittest.TestCase):
         done = [line for line in log.lines if " question-done " in line]
         self.assertEqual(len(done), 2)
         # The first asks Gemini and Groq too (both 503, then off for the run); the second only Azure.
-        self.assertIn("drafts=1 by_provider=azure:1 failed_by_provider=gemini:1,groq:1", done[0])
-        self.assertIn("drafts=1 by_provider=azure:1 failed_by_provider=- ", done[1])
+        self.assertIn("drafts=1 target=4 by_provider=azure:1 failed_by_provider=gemini:1,groq:1", done[0])
+        self.assertIn("drafts=1 target=4 by_provider=azure:1 failed_by_provider=- ", done[1])
         self.assertEqual(stats.drafts_by_provider, {"azure": 2})
         self.assertIn("Drafts by provider (all forecasts): azure:2", stats.markdown())
         start = next(line for line in log.lines if " shares-start " in line)
@@ -394,7 +401,7 @@ class WholeRunTest(unittest.TestCase):
         stats, log, bot, _ = self.run_round([listing_post(46898)], [], openrouter_off=True)
         done = [line for line in log.lines if " question-done " in line]
         self.assertEqual(len(done), 1, msg=[line.split(" ", 2)[1] for line in log.lines])
-        self.assertIn("drafts=3 by_provider=azure:1,gemini:1,groq:1 failed_by_provider=- ", done[0])
+        self.assertIn("drafts=3 target=4 by_provider=azure:1,gemini:1,groq:1 failed_by_provider=- ", done[0])
         self.assertEqual(self.fake.calls.get("gemini-3.6-flash"), 1)
         self.assertEqual(self.fake.calls.get("qwen/qwen3.8-27b"), 1)
         self.assertEqual(self.fake.calls.get("api.exa.ai"), 2)  # Exa's monthly share has room
@@ -519,9 +526,10 @@ class SharesTest(unittest.TestCase):
         groq = providers.MODELS[providers.GROQ_QWEN]
         worst = groq.max_input_tokens + groq.max_output_tokens
         self.assertEqual(worst, minibench.GROQ_TOKENS_PER_DRAFT_WORST)
-        # 200,000 a day: the Cup's day cap at the worst case, MiniBench's share, a margin, the owner's local 42,500.
-        self.assertLessEqual(GROQ.per_day * worst + minibench.GROQ_TOKENS_PER_DAY + worst + 42_500, 200_000)
-        self.assertEqual(minibench.GROQ_TOKENS_PER_DAY, 60_000)
+        # 200,000 a day: the Cup's day cap at the worst case, MiniBench's share, a margin of one request
+        # (step 30: the 42,500 the owner's other local use had went to MiniBench).
+        self.assertLessEqual(GROQ.per_day * worst + minibench.GROQ_TOKENS_PER_DAY + worst, 200_000)
+        self.assertEqual(minibench.GROQ_TOKENS_PER_DAY, 102_500)
         self.assertGreaterEqual(GROQ.min_interval, 60.0)  # 8,000 tokens a minute: one request a minute
 
     def test_exa_month_fits_next_to_the_cup(self) -> None:
@@ -589,7 +597,8 @@ class SharesTest(unittest.TestCase):
         room = main.minibench_room(guards.providers)
         self.assertEqual(room["openrouter"], 12)
         self.assertEqual(room["gemini-3.6-flash"], 10)
-        self.assertEqual(room["groq-qwen3.8-27b"], 60_000 // 7_500)
+        # Step 30: 102,500 tokens, a draft counted at 5,000 once its worst case (7,500) fits: 1 + 95,000 // 5,000.
+        self.assertEqual(room["groq-qwen3.8-27b"], 20)
         self.assertAlmostEqual(room["azure-gpt-5-mini"], 0.15 / minibench.AZURE_USD_PER_DRAFT)  # the run's $0.15 binds
 
     def test_azure_critic_only_with_the_draft_reserve_left(self) -> None:
