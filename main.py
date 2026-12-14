@@ -6,6 +6,7 @@ import os
 import re
 import statistics
 import sys
+import time
 from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 from dataclasses import dataclass, field
@@ -1175,6 +1176,8 @@ class polypus(ForecastBot):  # noqa: N801
     # Step 30, set by run_minibench before each question: the questions still to forecast (open now and
     # expected to open), from which the number of drafts is chosen (minibench.draft_target).
     minibench_outlook: "minibench.Outlook | None" = None
+    # Step 31: time.monotonic() after which a failed draft is not replaced if another one answered.
+    minibench_deadline: float | None = None
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
@@ -1281,9 +1284,50 @@ class polypus(ForecastBot):  # noqa: N801
                 {quota: self.minibench_outlook.remaining(minibench.QUOTA_ZONES[quota]) for _, _, quota in candidates},
             )
         self.draft_targets[question.page_url] = target
-        planned = minibench.plan_drafts(candidates, minibench_room(registry), target=target)
+        planned = minibench.plan_drafts(candidates, minibench_room(registry), target=target,
+                                        day_room=minibench_room(registry, per_run=False),
+                                        full=minibench_full_shares(registry))
         self._planned_drafts[question.page_url] = len(planned)
         return planned
+
+    async def _replace_failed_drafts(
+        self, question: MetaculusQuestion, research: str, models: list[str], outcomes: list[Any]
+    ) -> tuple[list[str], list[Any]]:
+        """
+        MiniBench (step 31): while fewer drafts than the target answered, ask the next models with share left,
+        providers not yet asked first, until the target is reached or none is left. Returns every model asked
+        and its outcome. With the question near its close, one draft in hand is posted rather than replaced.
+        """
+        models, outcomes = list(models), list(outcomes)
+        registry = self.run_guards.providers
+        target = self.draft_targets.get(question.page_url, minibench.DRAFT_TARGET)
+        while True:
+            if any(isinstance(o, BaseException) and not isinstance(o, Exception) for o in outcomes):
+                break  # a run guard abort: split_ensemble_outcomes re-raises it
+            answered = sum(1 for o in outcomes if not isinstance(o, BaseException))
+            if answered >= target:
+                break
+            if answered and self.minibench_deadline is not None and time.monotonic() >= self.minibench_deadline:
+                break
+            candidates = [
+                (model, providers.provider_of(registry_name(model)), providers.MODELS[registry_name(model)].quota)
+                for model in self.ensemble_models
+                if model not in models and registry.unavailable_reason(registry_name(model)) is None
+            ]
+            more = minibench.plan_drafts(
+                candidates, minibench_room(registry), target=target - answered,
+                day_room=minibench_room(registry, per_run=False), full=minibench_full_shares(registry),
+                tried={providers.provider_of(registry_name(model)) for model in models},
+            )
+            if not more:
+                break
+            outcomes += await asyncio.gather(
+                *(self._forecast_with_model(model, question, research) for model in more),
+                return_exceptions=True,
+            )
+            models += more
+        self._planned_drafts[question.page_url] = len(models)  # the comment header's "asked"
+        return models, outcomes
 
     async def _research_and_make_predictions(
         self, question: MetaculusQuestion
@@ -1316,6 +1360,8 @@ class polypus(ForecastBot):  # noqa: N801
             ),
             return_exceptions=True,
         )
+        if self.minibench_target is not None and self.run_guards is not None:
+            draft_models, outcomes = await self._replace_failed_drafts(question, research_to_use, draft_models, outcomes)
         try:
             succeeded, failed = split_ensemble_outcomes(draft_models, outcomes)
             self._ensemble_results[question.page_url] = (succeeded, failed)
@@ -3373,6 +3419,21 @@ def minibench_room(registry: providers.ProviderRegistry, per_run: bool = True) -
     return room
 
 
+def minibench_full_shares(registry: providers.ProviderRegistry) -> dict[str, float]:
+    """Each quota's whole MiniBench share for a day, in drafts (step 31; what minibench_room is a part of)."""
+    full: dict[str, float] = {}
+    for name, quota in providers.QUOTAS.items():
+        if quota.provider == "azure":
+            full[name] = (registry.azure_usd_day_cap or 0.0) / minibench.AZURE_USD_PER_DRAFT
+            continue
+        drafts = float(registry.day_cap(quota))
+        if name in registry.day_token_caps:
+            spare = registry.day_token_caps[name] - minibench.GROQ_TOKENS_PER_DRAFT_WORST
+            drafts = min(drafts, float(1 + spare // minibench.GROQ_TOKENS_PER_DRAFT_EXPECTED))
+        full[name] = drafts
+    return full
+
+
 def minibench_day_room(registry: providers.ProviderRegistry, outlook: minibench.Outlook) -> dict[str, float]:
     """
     The room in each share for the rest of its day, in drafts, to set against the questions still to
@@ -3604,6 +3665,9 @@ async def run_minibench(
         bot.minibench_outlook = minibench.Outlook(
             todo=len(todo), now=current, opened=len(seen), first_open=first_open,
             expects_more=target == MINIBENCH_SLUG,
+        )
+        bot.minibench_deadline = (
+            time.monotonic() + (pick.close_time - current).total_seconds() - minibench.REPLACE_MARGIN.total_seconds()
         )
         log("question-start", post=pick.post_id, closes=pick.close_time, todo=len(todo), opened=len(seen))
         try:

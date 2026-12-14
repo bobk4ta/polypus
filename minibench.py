@@ -212,6 +212,9 @@ GROQ_TOKENS_PER_FORECAST = GROQ_TOKENS_PER_DRAFT_WORST
 # in their day at 4 drafts (`draft_target`), otherwise 2 (DRAFT_TARGET_LOW).
 DRAFT_TARGET = 4
 DRAFT_TARGET_LOW = 2
+# Step 31: a failed draft is not replaced this close to the question's close once another draft answered
+# (the critic, the post and the comment still have to fit).
+REPLACE_MARGIN = timedelta(minutes=6)
 # What one draft is taken to cost when the room in a share is counted.
 AZURE_USD_PER_DRAFT = 0.006  # measured: 3 Cup drafts $0.0168 (2026-12-06)
 # The Azure critic (the fallback when Gemini 3.8 Flash's share is used) runs only if this much of
@@ -223,21 +226,36 @@ AZURE_CRITIC_WORST_USD = 0.035
 
 
 def plan_drafts(candidates: Iterable[tuple[str, str, str]], room: Mapping[str, float],
-                target: int = DRAFT_TARGET) -> list[str]:
+                target: int = DRAFT_TARGET, day_room: Mapping[str, float] | None = None,
+                full: Mapping[str, float] | None = None, tried: Iterable[str] = ()) -> list[str]:
     """
     The draft models for one question: `candidates` are (model, provider, quota) of the models
     that can be called now, in the bot's order; `room` is how many more drafts each quota's share
     allows today. At most `target`, one per provider first, most room first; then more models of
     a provider while their quota has room. Ties keep the bot's order.
+
+    Step 31: with `day_room` (drafts left today per quota) and `full` (each whole share in drafts), only the
+    first model is the one with most room today; every further one is the one with the largest part of its
+    share left, so the partner of the big share rotates and each small share is used. `tried` are providers
+    already asked for this question (a replacement for a failed draft): the others come first.
     """
     left = {quota: float(value) for quota, value in room.items()}
     pool = [(i, model, provider, quota) for i, (model, provider, quota) in enumerate(candidates)]
     chosen: list[tuple[int, str]] = []
-    providers_used: set[str] = set()
+    providers_used: set[str] = set(tried)
+
+    def rank(quota: str) -> tuple[float, float]:
+        if day_room is None or full is None:
+            return (left.get(quota, 0.0), 0.0)
+        today = day_room.get(quota, 0.0)
+        if not chosen and not tried:
+            return (today, 0.0)
+        return (today / max(full.get(quota, 0.0), 1.0), today)
+
     for one_per_provider in (True, False):
         while len(chosen) < target:
             options = [
-                (left.get(quota, 0.0), -i, model, provider, quota) for i, model, provider, quota in pool
+                (rank(quota), -i, model, provider, quota) for i, model, provider, quota in pool
                 if left.get(quota, 0.0) >= 1 and model not in {m for _, m in chosen}
                 and (not one_per_provider or provider not in providers_used)
             ]
