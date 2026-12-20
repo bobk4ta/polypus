@@ -21,7 +21,8 @@ from bot_helpers import (
     ASKNEWS_LATEST_NEWS_COST,
     AskNewsBudgetExceeded,
     MINIBENCH_SLUG,
-    MINIBENCH_TARGETS,
+    MINIBENCH_TEST_TARGET as MINIBENCH_TEST_TARGET_NAME,
+    MINIBENCH_RUN_TARGETS,
     MetaculusRateLimited,
     RunGuards,
     asknews_configured,
@@ -33,6 +34,8 @@ from bot_helpers import (
     require_allowed_project,
     require_allowed_question,
     require_minibench_question,
+    require_tournament_question,
+    set_cup_project,
     silence_noisy_dependencies,
     tavily_configured,
 )
@@ -68,10 +71,12 @@ from forecasting_tools import (
 from asknews_sdk import AsyncAskNewsSDK
 from forecasting_tools.data_models.forecast_report import ResearchWithPredictions
 
+import asknews_budget
 import critic
 import free_news
 import minibench
 import providers
+import tournament
 from critic import CritiqueRecord, Verdict
 from exa_news import ExaResearcher, ExaResult
 from forecast_parsing import parse_binary, parse_date_percentiles, parse_options, parse_percentiles
@@ -1178,6 +1183,11 @@ class polypus(ForecastBot):  # noqa: N801
     minibench_outlook: "minibench.Outlook | None" = None
     # Step 31: time.monotonic() after which a failed draft is not replaced if another one answered.
     minibench_deadline: float | None = None
+    # Step 33, set only by run_minibench for a seasonal-tournament question (minibench_target "tournament"):
+    # the project tournament.check_tournament_project accepted (or the bot-testing-area stand-in of the live
+    # check). The question then goes through require_tournament_question; everything else of the MiniBench
+    # path (one forecast, the comment, content-free logs, one draft enough) applies unchanged.
+    tournament_project: "tournament.Project | None" = None
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
@@ -1215,13 +1225,21 @@ class polypus(ForecastBot):  # noqa: N801
         # Every forecast path (tournament, --post-id) goes through here, before
         # any LLM call or publish. See ALLOWED_PROJECTS in bot_helpers.py.
         if self.minibench_target is not None:
-            require_minibench_question(
-                question.page_url,
-                question.default_project_id,
-                question.tournament_slugs,
-                self.minibench_target,
-                self.minibench_project,
-            )
+            if self.minibench_target == "tournament":
+                require_tournament_question(
+                    question.page_url,
+                    question.default_project_id,
+                    question.tournament_slugs,
+                    self.tournament_project,
+                )
+            else:
+                require_minibench_question(
+                    question.page_url,
+                    question.default_project_id,
+                    question.tournament_slugs,
+                    self.minibench_target,
+                    self.minibench_project,
+                )
             if question.already_forecasted:
                 raise MiniBenchAlreadyForecast(
                     f"post {question.id_of_post}: this bot already forecast it; MiniBench allows one forecast per question"
@@ -1935,20 +1953,32 @@ class polypus(ForecastBot):  # noqa: N801
             return research
         return await self._try_free_news(question, record)
 
+    def _asknews_calls_for_question(self) -> int:
+        """Step 33: the calls this question's AskNews research takes: its kind's cap with a ledger, else both searches."""
+        account = self.run_guards.asknews_account if self.run_guards is not None else None
+        return ASKNEWS_CALLS_PER_QUESTION if account is None else account.per_question
+
     def _asknews_skip_reason(self) -> str | None:
         guards = self.run_guards
         if not asknews_configured():
             return "AskNews not configured (no ASKNEWS_API_KEY)"
         if self.asknews_disabled_reason is not None:
             return f"AskNews failed earlier in this run ({self.asknews_disabled_reason})"
-        if guards is None or guards.asknews_calls_remaining() < ASKNEWS_CALLS_PER_QUESTION:
+        needed = self._asknews_calls_for_question()
+        if needed <= 0:
+            return "AskNews not used for this kind of question"
+        if guards is None or guards.asknews_calls_remaining() < needed:
             used = guards.asknews_calls if guards else 0
             cap = guards.max_asknews_calls if guards else 0
             logger.warning(f"AskNews call cap reached ({used}/{cap}); trying the free sources")
             return (
                 f"AskNews call cap reached ({used}/{cap} used, "
-                f"{ASKNEWS_CALLS_PER_QUESTION} needed per question)"
+                f"{needed} needed per question)"
             )
+        # Step 33: the monthly / seasonal allotment (and, for MiniBench and the Cup, the tournament's reserve)
+        # must cover the whole question before a query is written; a request it would refuse is never sent.
+        if guards.asknews_account is not None and not guards.asknews_account.can_start(needed):
+            return "AskNews monthly or seasonal allotment reached (hard stop under the plan)"
         return None
 
     async def _try_asknews(self, record: ResearchRecord) -> str | None:
@@ -2281,7 +2311,17 @@ class polypus(ForecastBot):  # noqa: N801
         """(formatted articles, number of articles)."""
         # AskNewsSearcher.get_formatted_news_async with a separate query per
         # search (it sends the same query to both).
+        # Step 33: with the monthly ledger, MiniBench and Cup questions get the latest-news search only (1 call);
+        # the tournament gets both. Each search's reserved worst case is settled to the article text received.
         searcher = AskNewsSearcher()
+        account = self.run_guards.asknews_account if self.run_guards is not None else None
+        archive = account is None or account.per_question >= ASKNEWS_CALLS_PER_QUESTION
+
+        def settle(cost: int, articles: list) -> None:
+            if account is not None:
+                text = searcher._format_articles(articles) if articles else ""
+                account.settle(asknews_budget.TOKENS_WORST[cost], asknews_budget.tokens_of(text))
+
         async with AsyncAskNewsSDK(
             client_id=searcher.client_id,
             client_secret=searcher.client_secret,
@@ -2295,16 +2335,20 @@ class polypus(ForecastBot):  # noqa: N801
                 strategy="latest news",
                 try_cache=searcher._default_try_cache,
             )
-            await asyncio.sleep(searcher._default_rate_limit)
-            historical_response = await ask.news.search_news(
-                query=queries.archive,
-                n_articles=10,
-                return_type="both",
-                strategy="news knowledge",
-                try_cache=searcher._default_try_cache,
-            )
-        hot_articles = hot_response.as_dicts
-        historical_articles = historical_response.as_dicts
+            hot_articles = hot_response.as_dicts
+            settle(ASKNEWS_LATEST_NEWS_COST, hot_articles)
+            historical_articles = []
+            if archive:
+                await asyncio.sleep(searcher._default_rate_limit)
+                historical_response = await ask.news.search_news(
+                    query=queries.archive,
+                    n_articles=10,
+                    return_type="both",
+                    strategy="news knowledge",
+                    try_cache=searcher._default_try_cache,
+                )
+                historical_articles = historical_response.as_dicts
+                settle(ASKNEWS_ARCHIVE_COST, historical_articles)
         formatted_articles = "Here are the relevant news articles:\n\n"
         if hot_articles:
             formatted_articles += searcher._format_articles(hot_articles)
@@ -3308,8 +3352,12 @@ def post_pending_comments(
             stats.comments_pending.append(post_id)
 
 
-def minibench_forecasts(client: MetaculusClient, me: int, now: datetime, max_pages: int = 3) -> list[tuple[int, datetime]]:
-    """(post id, time) of this bot's MiniBench forecasts of this month and of every provider day now."""
+def minibench_forecasts(client: MetaculusClient, me: int, now: datetime, max_pages: int = 3,
+                        also: Iterable[int] = ()) -> list[tuple[int, datetime]]:
+    """
+    (post id, time) of this bot's MiniBench forecasts of this month and of every provider day now; step 33:
+    also those on the projects in `also` (the seasonal tournament while it is on).
+    """
     posts: list[dict] = []
     for _ in range(max_pages):
         data = _metaculus_get(
@@ -3328,7 +3376,39 @@ def minibench_forecasts(client: MetaculusClient, me: int, now: datetime, max_pag
         posts += results
         if not results or not data.get("next"):
             break
-    return minibench.my_minibench_forecasts(posts)
+    return minibench.my_minibench_forecasts(posts, also=also)
+
+
+def workflow_forecasts_by_kind(client: MetaculusClient, me: int, now: datetime, tournament_id: int | None,
+                               max_pages: int = 3) -> list[tuple[int, str, datetime]]:
+    """
+    Step 33, for AskNews's stateless floor: (post id, "minibench" | "tournament", time) of this bot's forecasts
+    on MiniBench and (while on) the seasonal tournament, from the same listing as minibench_forecasts.
+    """
+    posts: list[dict] = []
+    for _ in range(max_pages):
+        data = _metaculus_get(
+            client, "/posts/",
+            {"forecaster_id": me, "open_time__gte": minibench.usage_window_start(now).strftime("%Y-%m-%dT%H:%M:%SZ"),
+             "statuses": ["open", "closed", "resolved"], "limit": 100, "offset": len(posts), "with_cp": "true"},
+        )
+        results = data.get("results") or []
+        posts += results
+        if not results or not data.get("next"):
+            break
+    found = []
+    for post in posts:
+        project = (post.get("projects") or {}).get("default_project") or {}
+        kind = "minibench" if minibench.is_minibench_project(project) else (
+            "tournament" if tournament_id is not None and project.get("id") == tournament_id else None)
+        if kind is None:
+            continue
+        for question in minibench._questions(post):
+            for entry in minibench.forecast_entries(question):
+                when = minibench._parse_time(entry.get("start_time"))
+                if when is not None:
+                    found.append((int(post["id"]), kind, when))
+    return found
 
 
 def minibench_usage(client: MetaculusClient, me: int, now: datetime, max_pages: int = 3) -> minibench.Usage:
@@ -3364,20 +3444,37 @@ def count_minibench_usage(
     )
 
 
+# MiniBench's own shares (step 26-30), used whenever the seasonal tournament is off.
+MINIBENCH_ONLY_SHARES = tournament.Shares(
+    requests=minibench.SHARES,
+    groq_tokens=minibench.GROQ_TOKENS_PER_DAY,
+    azure_usd_day=minibench.AZURE_USD_PER_DAY,
+    exa_month=minibench.EXA_SEARCHES_PER_MONTH,
+    tavily_month=minibench.TAVILY_SEARCHES_PER_MONTH,
+)
+
+
 def configure_minibench_quotas(
-    guards: RunGuards, usage: minibench.Usage | minibench.Counted, searches: minibench.SearchLedger, now: datetime
-) -> None:
+    guards: RunGuards, usage: minibench.Usage | minibench.Counted, searches: minibench.SearchLedger, now: datetime,
+    shares: tournament.Shares = MINIBENCH_ONLY_SHARES, reserve: tournament.Reserve = tournament.NO_RESERVE,
+    run_caps: tuple[int, int] | None = None,
+) -> tuple[int, int]:
     """
     MiniBench's shares per provider day; what it used so far as floors. With a Counted (step 29)
     the floors are already reconciled with the ledger; a Usage (stateless only) is combined with
     the search ledger the step-26 way.
+
+    Step 33: `shares` are tournament.SHARED while the seasonal tournament is on (MiniBench's own shares
+    otherwise), and a MiniBench question gets them less `reserve` (what the tournament questions still
+    expected may take: first claim). Called again before each question then; `run_caps` are the run's own
+    Exa and Tavily caps from the first call (returned by it), so a later call never raises them.
     """
     registry = guards.providers
-    registry.day_caps = dict(minibench.SHARES)
+    registry.day_caps = {q: max(0, n - reserve.requests.get(q, 0)) for q, n in shares.requests.items()}
     registry.day_floors = dict(usage.requests)
-    registry.day_token_caps = {GROQ_QUOTA: minibench.GROQ_TOKENS_PER_DAY}
+    registry.day_token_caps = {GROQ_QUOTA: max(0, shares.groq_tokens - reserve.groq_tokens)}
     registry.day_token_floors = {GROQ_QUOTA: usage.groq_tokens}
-    registry.azure_usd_day_cap = minibench.AZURE_USD_PER_DAY
+    registry.azure_usd_day_cap = max(0.0, shares.azure_usd_day - reserve.azure_usd)
     registry.azure_usd_day_floor = usage.azure_usd
     registry.azure_usd_cap = min(registry.azure_usd_cap, minibench.AZURE_USD_PER_RUN)
     if isinstance(usage, minibench.Counted):
@@ -3385,10 +3482,10 @@ def configure_minibench_quotas(
     else:
         exa_used = max(searches.exa_month(now), usage.exa_month)
         tavily_used = max(searches.tavily_month(now), usage.tavily_month)
-    guards.max_exa_searches = max(0, min(guards.max_exa_searches, minibench.EXA_SEARCHES_PER_MONTH - exa_used))
-    guards.max_tavily_searches = max(
-        0, min(guards.max_tavily_searches, minibench.TAVILY_SEARCHES_PER_MONTH - tavily_used)
-    )
+    exa_run, tavily_run = run_caps or (guards.max_exa_searches, guards.max_tavily_searches)
+    guards.max_exa_searches = max(0, min(exa_run, shares.exa_month - reserve.exa - exa_used))
+    guards.max_tavily_searches = max(0, min(tavily_run, shares.tavily_month - reserve.tavily - tavily_used))
+    return exa_run, tavily_run
 
 
 def minibench_room(registry: providers.ProviderRegistry, per_run: bool = True) -> dict[str, float]:
@@ -3464,7 +3561,8 @@ def minibench_azure_critic_refusal(registry: providers.ProviderRegistry, model: 
 
 
 def minibench_shares(registry: providers.ProviderRegistry, guards: RunGuards,
-                     counted: minibench.Counted) -> tuple[dict[str, float], dict[str, float]]:
+                     counted: minibench.Counted,
+                     shares: tournament.Shares = MINIBENCH_ONLY_SHARES) -> tuple[dict[str, float], dict[str, float]]:
     """(used, left) per share, for MiniBench's log: quota names, counts, tokens and dollars only."""
     used: dict[str, float] = {}
     left: dict[str, float] = {}
@@ -3480,9 +3578,9 @@ def minibench_shares(registry: providers.ProviderRegistry, guards: RunGuards,
     left["azure-usd"] = round(max(0.0, (registry.azure_usd_day_cap or 0.0) - registry.azure_day_usd()), 4)
     # The month's searches: counted at the run's start plus this run's (the run cap is not the share).
     used["exa-month"] = counted.exa_month + guards.exa_searches
-    left["exa-month"] = max(0, minibench.EXA_SEARCHES_PER_MONTH - used["exa-month"])
+    left["exa-month"] = max(0, shares.exa_month - used["exa-month"])
     used["tavily-month"] = counted.tavily_month + guards.tavily_searches
-    left["tavily-month"] = max(0, minibench.TAVILY_SEARCHES_PER_MONTH - used["tavily-month"])
+    left["tavily-month"] = max(0, shares.tavily_month - used["tavily-month"])
     return used, left
 
 
@@ -3543,6 +3641,10 @@ async def run_minibench(
     sleep: Any = None,
     cup_active: Any = None,
     max_questions: int | None = None,
+    tournament_project: "tournament.Project | None" = None,
+    minibench_on: bool = True,
+    minibench_budget_minutes: float | None = None,
+    asknews: "asknews_budget.Account | None" = None,
 ) -> minibench.RunStats:
     """
     The MiniBench path. Questions of `target` that are open and not yet forecast by this
@@ -3551,6 +3653,14 @@ async def run_minibench(
     questions at 08:50 Sofia time, when a Cup run is queued or running, when the run's
     minutes, LLM calls or Metaculus requests run short, or when no draft model is left
     (the rest are postponed to a later check). Logs only counts, ids, timings, error types.
+
+    Step 33: with target "minibench" the run also takes the FutureEval seasonal tournament's open
+    questions when `tournament_project` is given (main.py passes it only while TOURNAMENT_ENABLED is
+    "true" and the project checked out), all in one queue, soonest close first. A tournament question
+    goes through require_tournament_question and gets the shared shares whole (first claim, 4 drafts as
+    far as they go); a MiniBench question gets them less what the tournament questions still expected
+    may take, and is taken only within `minibench_budget_minutes`. Target "tournament-test" runs the
+    tournament path on bot-testing-area (the live check).
     """
     import time as _time
 
@@ -3559,33 +3669,51 @@ async def run_minibench(
     cup_active = cup_active or _cup_run_active
     started = clock()
     stats = minibench.RunStats(target=target)
-    bot.minibench_target = target
+    # (source, listing target, project the posts must belong to)
+    sources: list[tuple[str, str, tournament.Project | None]] = []
+    if target == tournament.TEST_TARGET:
+        sources.append(("tournament", tournament.TEST_SLUG, tournament.TEST_STAND_IN))
+        stats.tournament = "test"
+    elif target == MINIBENCH_TEST_TARGET_NAME:
+        sources.append(("minibench", target, None))
+    else:
+        if minibench_on:
+            sources.append(("minibench", MINIBENCH_SLUG, None))
+        if tournament_project is not None and not tournament_project.test:
+            sources.append(("tournament", str(tournament_project.id), tournament_project))
+            stats.tournament = "on"
+    tournament_on = stats.tournament == "on"
+    minibench_listing = next((listing for source, listing, _ in sources if source == "minibench"), None)
+    bot.minibench_target = minibench_listing or "tournament"
     bot.publish_reports_to_metaculus = False  # published here: forecast, then its comment
     bot.skip_previously_forecasted_questions = True
     bot.min_update_age_days = None
+    shares = tournament.SHARED if tournament_on else MINIBENCH_ONLY_SHARES
 
     me = int(_metaculus_get(client, "/users/me")["id"])
     post_pending_comments(client, guards, me, pending, stats, log, sleep=sleep)
     start = now()
-    forecasts = minibench_forecasts(client, me, start)
+    forecasts = minibench_forecasts(client, me, start, also=(tournament_project.id,) if tournament_on else ())
     usage = minibench.stateless_usage([when for _, when in forecasts], start)
     counted = count_minibench_usage(guards.providers, searches, forecasts, start)
-    configure_minibench_quotas(guards, counted, searches, start)
+    run_caps = configure_minibench_quotas(guards, counted, searches, start, shares=shares)
     # Step 29: is the ledger carried over from the last run (Actions cache)? known/unknown: this
     # bot's MiniBench forecasts that it has / has not counted (unknown ones: stateless count).
     log("ledger", found=guards.providers.ledger.loaded, searches_found=searches.loaded, mode=counted.mode,
         known=counted.known, unknown=counted.unknown)
     log("quotas", forecasts_today_utc=usage.forecasts_today_utc, exa_left=guards.max_exa_searches,
         tavily_left=guards.max_tavily_searches, azure_usd_today=round(guards.providers.azure_day_usd(), 4))
-    used, left = minibench_shares(guards.providers, guards, counted)
+    used, left = minibench_shares(guards.providers, guards, counted, shares)
     log("shares-start", used=used, left=left)
+    if asknews is not None:
+        log("asknews-start", mode=asknews.used.mode, unknown=asknews.used.unknown, **asknews.summary())
 
     # Step 30: how many questions the round has opened and when it began, for the number of drafts.
     seen: dict[int, datetime | None] = {}
     timing_known = False
-    if target == MINIBENCH_SLUG:
+    if minibench_listing == MINIBENCH_SLUG:
         try:
-            seen = minibench_round_timing(client, target)
+            seen = minibench_round_timing(client, MINIBENCH_SLUG)
             timing_known = bool(seen)
         except (Exception, MetaculusRateLimited) as e:
             log("round-timing", ok=False, error=_error_type(e))
@@ -3611,36 +3739,47 @@ async def run_minibench(
         if guards.metaculus_rate_limited:
             stats.stopped = "metaculus-429"
             break
-        if guards.max_metaculus_requests - guards.metaculus_requests < MINIBENCH_METACULUS_PER_QUESTION + 1:
+        if guards.max_metaculus_requests - guards.metaculus_requests < MINIBENCH_METACULUS_PER_QUESTION + len(sources):
             stats.stopped = "metaculus-request-cap"
             break
         if guards.max_llm_calls - guards.llm_calls < LLM_CALLS_PER_QUESTION_WORST_CASE:
             stats.stopped = "llm-call-cap"
             break
+        questions: list[minibench.OpenQuestion] = []
         try:
-            posts = []
-            for _ in range(3):
-                data = _metaculus_get(
-                    client, "/posts/",
-                    # with_cp=true, or the listing leaves my_forecasts (this bot's forecasts) null.
-                    {"tournaments": target, "statuses": "open", "limit": 100, "offset": len(posts), "with_cp": "true"},
-                )
-                posts += data.get("results") or []
-                if not data.get("results") or not data.get("next"):
-                    break
+            for source, listing, project in sources:
+                posts = []
+                for _ in range(3):
+                    data = _metaculus_get(
+                        client, "/posts/",
+                        # with_cp=true, or the listing leaves my_forecasts (this bot's forecasts) null.
+                        {"tournaments": listing, "statuses": "open", "limit": 100, "offset": len(posts), "with_cp": "true"},
+                    )
+                    posts += data.get("results") or []
+                    if not data.get("results") or not data.get("next"):
+                        break
+                if source == "minibench" and listing == MINIBENCH_SLUG:
+                    projects = {minibench_project_id((p.get("projects") or {}).get("default_project")) for p in posts}
+                    if len(projects) > 1:
+                        raise _StopRun("several-minibench-projects")
+                    bot.minibench_project = next(iter(projects), bot.minibench_project)
+                if project is not None:
+                    # A post listed in the tournament whose own project is another one is never selected.
+                    kept = [p for p in posts if ((p.get("projects") or {}).get("default_project") or {}).get("id") == project.id]
+                    if len(kept) != len(posts):
+                        log("tournament-posts-dropped", other_project=len(posts) - len(kept))
+                    posts = kept
+                questions += minibench.open_questions(posts, now(), source=source)
+        except _StopRun as e:
+            stats.stopped = str(e)
+            break
         except (Exception, MetaculusRateLimited) as e:
             stats.stopped = f"listing-{_error_type(e)}"
             break
-        if target == MINIBENCH_SLUG:
-            projects = {minibench_project_id((p.get("projects") or {}).get("default_project")) for p in posts}
-            if len(projects) > 1:
-                stats.stopped = "several-minibench-projects"
-                break
-            bot.minibench_project = next(iter(projects), bot.minibench_project)
         current = now()
-        questions = minibench.open_questions(posts, current)
         for q in questions:
-            seen[q.post_id] = q.open_time or seen.get(q.post_id)
+            if q.source == "minibench":
+                seen[q.post_id] = q.open_time or seen.get(q.post_id)
         stats.open_questions = max(stats.open_questions, len(questions))
         stats.already_forecast = sum(1 for q in questions if q.forecast)
         stats.state_unknown = sum(1 for q in questions if not q.known)
@@ -3649,6 +3788,14 @@ async def run_minibench(
             1 for q in questions
             if not q.forecast and q.close_time - current < minibench.QUESTION_MIN_TIME_TO_CLOSE
         )
+        if minibench_budget_minutes is not None and elapsed + minibench.QUESTION_MINUTES > minibench_budget_minutes:
+            # Step 33: the month's minutes left beyond the tournament's are used up: tournament questions only.
+            kept_back = [q.post_id for q in todo if q.source == "minibench"]
+            if kept_back:
+                stats.postpone("minutes-kept-for-tournament", kept_back)
+            todo = [q for q in todo if q.source != "minibench"]
+            if not todo and kept_back:
+                stats.stopped = "minutes-kept-for-tournament"
         if not todo:
             break
         if not minibench_draft_model_left(bot):
@@ -3659,17 +3806,33 @@ async def run_minibench(
         tried.add(pick.post_id)
         q_started = clock()
         exa_before, tavily_before = guards.exa_searches, guards.tavily_searches
-        # Before each question: those left to forecast (open now) and, with the round's timing, those to come.
-        # No known first opening (listing failed): all the round's questions not yet seen count as to come.
-        first_open = min((t for t in seen.values() if t is not None), default=None) if timing_known else None
-        bot.minibench_outlook = minibench.Outlook(
-            todo=len(todo), now=current, opened=len(seen), first_open=first_open,
-            expects_more=target == MINIBENCH_SLUG,
-        )
+        tournament_todo = sum(1 for q in todo if q.source == "tournament")
+        minibench_todo = len(todo) - tournament_todo
+        if pick.source == "tournament":
+            bot.minibench_target = "tournament"
+            bot.tournament_project = next(project for source, _, project in sources if source == "tournament")
+            bot.minibench_outlook = None  # first claim: the full draft target, as far as the shares go
+            reserve = tournament.NO_RESERVE
+        else:
+            bot.minibench_target = minibench_listing
+            bot.tournament_project = None
+            # Before each question: those left to forecast (open now) and, with the round's timing, those to come.
+            # No known first opening (listing failed): all the round's questions not yet seen count as to come.
+            first_open = min((t for t in seen.values() if t is not None), default=None) if timing_known else None
+            bot.minibench_outlook = minibench.Outlook(
+                todo=minibench_todo, now=current, opened=len(seen), first_open=first_open,
+                expects_more=minibench_listing == MINIBENCH_SLUG,
+            )
+            reserve = tournament.share_reserve(current, tournament_todo) if tournament_on else tournament.NO_RESERVE
+        if tournament_on:
+            configure_minibench_quotas(guards, counted, searches, current, shares=shares, reserve=reserve, run_caps=run_caps)
+        if asknews is not None:
+            asknews.set_question(pick.source, tournament_todo if tournament_on else None)
         bot.minibench_deadline = (
             time.monotonic() + (pick.close_time - current).total_seconds() - minibench.REPLACE_MARGIN.total_seconds()
         )
-        log("question-start", post=pick.post_id, closes=pick.close_time, todo=len(todo), opened=len(seen))
+        log("question-start", post=pick.post_id, closes=pick.close_time, todo=len(todo), opened=len(seen),
+            source=pick.source)
         try:
             question = client.get_question_by_post_id(pick.post_id)
             if question.already_forecasted:
@@ -3689,16 +3852,18 @@ async def run_minibench(
                 # Every planned model's share ran out before it was asked: no draft, nothing posted.
                 stats.postpone("no-draft-model-left", [pick.post_id])
                 log("question-postponed", post=pick.post_id, why="no-draft-model-left",
-                    minutes=round((clock() - q_started) / 60, 2))
+                    minutes=round((clock() - q_started) / 60, 2), source=pick.source)
                 continue
             stats.fail(error, pick.post_id)
             log("question-failed", post=pick.post_id, error=error, where=_error_where(e),
-                minutes=round((clock() - q_started) / 60, 2))
+                minutes=round((clock() - q_started) / 60, 2), source=pick.source)
             continue
         finally:
             searches.add(now(), guards.exa_searches - exa_before, guards.tavily_searches - tavily_before)
         # The ledger now holds this forecast's calls: later runs count it by them, not statelessly.
         guards.providers.ledger.add_forecast(pick.post_id, now())
+        if asknews is not None:
+            asknews.ledger.add_post(pick.post_id, now())
         drafts = bot.draft_counts.get(question.page_url, 0)
         by_provider = bot.draft_providers.get(question.page_url, {})
         failed_by_provider = bot.draft_failures.get(question.page_url, {})
@@ -3711,24 +3876,53 @@ async def run_minibench(
         record = next((r for r in reversed(bot.critique_log) if r.page_url == question.page_url), None)
         stats.critic_used += int(bool(record is not None and record.critic))
         stats.forecast_now.append(pick.post_id)
+        stats.by_source[pick.source] = stats.by_source.get(pick.source, 0) + 1
         if published:
             stats.comments_posted += 1
         else:
             stats.comments_pending.append(pick.post_id)
         log("question-done", post=pick.post_id, drafts=drafts, target=draft_target or 0, by_provider=by_provider,
             failed_by_provider=failed_by_provider, comment=published,
-            minutes=round((clock() - q_started) / 60, 2))
+            minutes=round((clock() - q_started) / 60, 2), source=pick.source)
 
     stats.azure_usd = guards.providers.azure_usd
     stats.tavily, stats.exa = guards.tavily_searches, guards.exa_searches
     stats.market_requests = guards.market_requests
     stats.llm_calls, stats.metaculus_requests = guards.llm_calls, guards.metaculus_requests
     stats.minutes = (clock() - started) / 60
-    used, left = minibench_shares(guards.providers, guards, counted)
+    if tournament_on:
+        configure_minibench_quotas(guards, counted, searches, now(), shares=shares, run_caps=run_caps)
+    used, left = minibench_shares(guards.providers, guards, counted, shares)
     log("shares-end", used=used, left=left)
+    if asknews is not None:
+        log("asknews-end", **asknews.summary())
     log("run-end", stopped=stats.stopped or "nothing-left", forecast=len(stats.forecast_now),
-        failed=stats.failed, postponed=len(stats.postponed), pending_comments=len(stats.comments_pending))
+        failed=stats.failed, postponed=len(stats.postponed), pending_comments=len(stats.comments_pending),
+        by_source=stats.by_source, tournament=stats.tournament)
     return stats
+
+
+class _StopRun(Exception):
+    """A listing that stops the run (its message is a single log word)."""
+
+
+def cup_run_settings(env: Any, default_questions: int) -> tuple[int, dict[str, int] | None]:
+    """
+    Step 33: the Cup run's questions and per-day quota caps. Tournament off: MAX_QUESTIONS_PER_RUN and the
+    caps of providers.QUOTAS (None: nothing set), exactly as before. On: CUP_QUESTIONS_WITH_TOURNAMENT
+    (default 1) and the Cup's smaller reserve, so the tournament and MiniBench can share the rest.
+    """
+    questions = tournament.cup_questions_per_run(env, default_questions)
+    caps = dict(tournament.CUP_DAY_CAPS_WITH_TOURNAMENT) if tournament.enabled(env) else None
+    return questions, caps
+
+
+def asknews_allowed(ledger_file: str | None, run_mode: str, post_id: Any) -> bool:
+    """
+    Step 33: AskNews only where a ledger counts it: the Cup run and the MiniBench workflow's runs with
+    ASKNEWS_LEDGER_FILE set. Anything else (local runs, Test Bot, --post-id) gets no AskNews call.
+    """
+    return bool(ledger_file) and run_mode in ("minibench", "metaculus_cup") and post_id is None
 
 
 OPENROUTER_MODELS_URL = "https://openrouter.ai/api/v1/models"
@@ -3783,9 +3977,11 @@ if __name__ == "__main__":
     )
     parser.add_argument(
         "--minibench-target",
-        choices=list(MINIBENCH_TARGETS),
+        choices=list(MINIBENCH_RUN_TARGETS),
         default=MINIBENCH_SLUG,
-        help="--mode minibench only: the active MiniBench round, or bot-testing-area for a live check",
+        help="--mode minibench only: the active MiniBench round (and, when TOURNAMENT_ENABLED is true, the "
+        "seasonal tournament of TOURNAMENT_PROJECT), or bot-testing-area / tournament-test for a live check "
+        "of the MiniBench / tournament path",
     )
     parser.add_argument(
         "--post-id",
@@ -3869,8 +4065,20 @@ if __name__ == "__main__":
         # --research-only and --no-post: any non-GET Metaculus request is refused before it is sent.
         metaculus_read_only=read_only,
     ).install()
-    # Metaculus Cup mode forecasts at most this many not-yet-forecast questions.
-    max_questions_per_run = int(os.getenv("MAX_QUESTIONS_PER_RUN", "2"))
+    # Metaculus Cup mode forecasts at most this many not-yet-forecast questions. Step 33: one a day
+    # (tournament.CUP_QUESTIONS_WITH_TOURNAMENT, or the CUP_QUESTIONS_WITH_TOURNAMENT setting) while the
+    # seasonal tournament is on, with the Cup's smaller reserve of the free quotas; off, as before.
+    max_questions_per_run, cup_day_caps = cup_run_settings(os.environ, int(os.getenv("MAX_QUESTIONS_PER_RUN", "2")))
+    if run_mode == "metaculus_cup" and cup_day_caps is not None:
+        guards.providers.day_caps = cup_day_caps
+    # Step 33: AskNews's monthly / seasonal ledger (asknews_budget.py), so the bot-maker plan can never bill.
+    # The Cup and the MiniBench workflow keep separate ledgers with fixed allotments.
+    asknews_ledger_file = os.getenv("ASKNEWS_LEDGER_FILE")
+    asknews_workflow = "workflow" if run_mode == "minibench" else "cup"
+    if asknews_configured() and not asknews_allowed(asknews_ledger_file, run_mode, args.post_id):
+        # Only the Cup and MiniBench workflows keep an AskNews ledger; any other run (local, Test Bot,
+        # --post-id) would spend calls no ledger counts, so it gets none.
+        guards.max_asknews_calls = 0
 
     drop_openrouter_models_no_longer_free(guards.providers)
     # Drafts: the free OpenRouter models plus every other provider whose key is set.
@@ -3913,17 +4121,29 @@ if __name__ == "__main__":
     # Per-mode tournament URL shown in the summary banner footer. These
     # piggyback on the forecasting_tools SDK constants and need updating
     # whenever those rotate seasons.
-    tournament_page = "https://www.metaculus.com/tournament/{}/".format
-    TOURNAMENT_URLS = {
-        "tournament": tournament_page("fall-futureeval-2026"),
-        "metaculus_cup": tournament_page("metaculus-cup-fall-2026"),
-        "test_questions": tournament_page("bot-testing-area"),
-    }
-
     # Dispatch on mode. Each branch produces a list of ForecastReport (or
     # exceptions, since return_exceptions=True) which then flows into the
     # summary printers below.
     client = MetaculusClient()
+    # Step 33: the Cup's project from the CUP_PROJECT setting. 33108 (unset, or set to it) is the Fall 2026
+    # Cup as before, with no extra request; any other id is fetched and must check out as a Metaculus Cup
+    # season (tournament.check_cup_project), then replaces 33108 in ALLOWED_PROJECTS.
+    cup_project_id, cup_slug = tournament.DEFAULT_CUP_PROJECT, tournament.DEFAULT_CUP_SLUG
+    if run_mode != "minibench":
+        configured_cup = tournament.project_setting(os.getenv("CUP_PROJECT"))
+        if configured_cup is not None and configured_cup != tournament.DEFAULT_CUP_PROJECT:
+            cup = tournament.check_cup_project(
+                _metaculus_get(client, f"/projects/tournaments/{configured_cup}/"), configured_cup
+            )
+            set_cup_project(cup)
+            cup_project_id, cup_slug = cup.id, cup.slug
+            logger.info(f"Cup project from CUP_PROJECT: {cup.id} ({cup.slug})")
+    tournament_page = "https://www.metaculus.com/tournament/{}/".format
+    TOURNAMENT_URLS = {
+        "tournament": tournament_page("fall-futureeval-2026"),
+        "metaculus_cup": tournament_page(cup_slug),
+        "test_questions": tournament_page("bot-testing-area"),
+    }
     # Set by the Cup run only (v5.2: new questions and updates, listed apart in the job summary).
     cup_selection: CupSelection | None = None
     cup_selection_note: str | None = None
@@ -3942,12 +4162,44 @@ if __name__ == "__main__":
         pending = minibench.PendingComments(os.getenv("MINIBENCH_PENDING_FILE", ".minibench_pending.json"))
         searches = minibench.SearchLedger(os.getenv("MINIBENCH_SEARCH_LEDGER", ".minibench_searches.json"))
         budget = float(os.getenv("MINIBENCH_RUN_MINUTES") or minibench.MAX_RUN_MINUTES)
+        mb_budget_text = os.getenv("MINIBENCH_BUDGET_MINUTES") or ""
         try:
+            # Step 33: the seasonal tournament joins the scheduled run only while TOURNAMENT_ENABLED is "true",
+            # and only once its project checks out; a refused project stops nothing but the tournament.
+            tournament_project = None
+            if args.minibench_target == MINIBENCH_SLUG and tournament.enabled(os.environ):
+                try:
+                    configured = tournament.project_setting(os.getenv("TOURNAMENT_PROJECT"))
+                    if configured is None:
+                        raise tournament.ProjectRefused("no project set")
+                    tournament_project = tournament.check_tournament_project(
+                        _metaculus_get(client, f"/projects/tournaments/{configured}/"), configured
+                    )
+                    minibench_log("tournament", state="on", project=tournament_project.id)
+                except (tournament.ProjectRefused, Exception) as e:
+                    minibench_log("tournament", state="refused", error=_error_type(e))
+            else:
+                minibench_log("tournament", state="test" if args.minibench_target == tournament.TEST_TARGET else "off")
+            asknews_account = None
+            if asknews_configured() and asknews_ledger_file:
+                me_id = int(_metaculus_get(client, "/users/me")["id"])
+                ledger = asknews_budget.Ledger(asknews_ledger_file)
+                start_now = datetime.now(timezone.utc)
+                listed = workflow_forecasts_by_kind(
+                    client, me_id, start_now, tournament_project.id if tournament_project is not None else None
+                )
+                allotment = asknews_budget.ALLOTMENTS[asknews_workflow]
+                asknews_account = asknews_budget.Account(ledger, allotment, asknews_budget.count_used(ledger, listed, start_now, allotment))
+                guards.asknews_account = asknews_account
             mb_stats = asyncio.run(
                 run_minibench(
                     template_bot, client, guards, args.minibench_target, min(budget, minibench.MAX_RUN_MINUTES),
                     minibench_log, pending, searches,
                     max_questions=int(os.environ["MINIBENCH_MAX_QUESTIONS"]) if os.getenv("MINIBENCH_MAX_QUESTIONS") else None,
+                    tournament_project=tournament_project,
+                    minibench_on=tournament.minibench_enabled(os.environ),
+                    minibench_budget_minutes=float(mb_budget_text) if mb_budget_text.strip() else None,
+                    asknews=asknews_account,
                 )
             )
             crashed = None
@@ -3977,7 +4229,7 @@ if __name__ == "__main__":
         # (Jan/May/Sep). MetaculusClient.ACX_2025_TOURNAMENT = 32564 and
         # MetaculusClient.AI_2027_TOURNAMENT_ID = "ai-2027" are also valid
         # targets here.
-        require_allowed_project(client.CURRENT_METACULUS_CUP_ID)
+        require_allowed_project(cup_project_id)
         # At most max_questions_per_run questions: first those this bot hasn't
         # forecast yet, soonest-closing first; v5.2: free slots go to updates of
         # questions whose last forecast by this bot is at least UPDATE_MIN_AGE_DAYS
@@ -3987,14 +4239,26 @@ if __name__ == "__main__":
         # and would hit the per-run cap, so they are left out.
         listing_errors: list[BaseException] = []
         try:
-            open_questions = client.get_all_open_questions_from_tournament(
-                client.CURRENT_METACULUS_CUP_ID
-            )
+            open_questions = client.get_all_open_questions_from_tournament(cup_project_id)
         except MetaculusRateLimited as e:
             # The planned stop on a 429 (or the request cap); classify_run tells them apart.
             logger.warning(f"Metaculus stopped the run before any question: {e}")
             open_questions = []
             listing_errors.append(e)
+        if asknews_configured() and asknews_ledger_file and args.post_id is None:
+            now_cup = datetime.now(timezone.utc)
+            cup_ledger = asknews_budget.Ledger(asknews_ledger_file)
+            cup_forecasts = sorted({
+                (int(q.id_of_post or 0), "cup", when)
+                for q in open_questions
+                for when in (minibench._parse_time(e.get("start_time")) for e in _my_forecast_entries(q))
+                if when is not None
+            })
+            allotment = asknews_budget.ALLOTMENTS["cup"]
+            guards.asknews_account = asknews_budget.Account(
+                cup_ledger, allotment, asknews_budget.count_used(cup_ledger, cup_forecasts, now_cup, allotment)
+            )
+            guards.asknews_account.set_question("cup", None)
         cup_selection = select_cup_questions(
             open_questions,
             max_questions_per_run,
@@ -4027,6 +4291,10 @@ if __name__ == "__main__":
         forecast_reports = listing_errors + asyncio.run(
             template_bot.forecast_questions(cup_selection.questions, return_exceptions=True)
         )
+        if guards.asknews_account is not None:
+            for report in forecast_reports:
+                if not isinstance(report, BaseException) and report.question.id_of_post:
+                    guards.asknews_account.ledger.add_post(int(report.question.id_of_post), datetime.now(timezone.utc))
     elif run_mode == "test_questions":
         # The bot-testing-area tournament contains all question types and is
         # the recommended target for smoke-testing your bot.

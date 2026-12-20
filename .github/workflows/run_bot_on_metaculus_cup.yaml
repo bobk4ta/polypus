@@ -62,6 +62,16 @@ jobs:
           path: .provider_usage.json
           key: provider-usage-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: provider-usage-
+      # Step 33: the Cup's AskNews ledger (asknews_budget.py), its own cache so the ledger above is untouched.
+      # A lost ledger is never read as zero (the Cup's forecasts of the month are counted instead).
+      - name: Restore AskNews ledger
+        if: steps.guard.outputs.skip != 'true'
+        uses: actions/cache/restore@v6
+        continue-on-error: true
+        with:
+          path: .asknews_usage_cup.json
+          key: asknews-cup-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: asknews-cup-
       - name: Run bot
         if: steps.guard.outputs.skip != 'true'
         run: |
@@ -84,10 +94,17 @@ jobs:
           AZURE_OPENAI_ENDPOINT: ${{ secrets.AZURE_OPENAI_ENDPOINT }}
           MAX_LLM_CALLS_PER_RUN: "60"
           MAX_METACULUS_REQUESTS_PER_RUN: "20"
-          MAX_ASKNEWS_CALLS_PER_RUN: "21"
+          MAX_ASKNEWS_CALLS_PER_RUN: "3" # step 33: asknews_budget.PER_RUN["cup"] (no key is set yet)
+          ASKNEWS_LEDGER_FILE: ".asknews_usage_cup.json"
           MAX_NEWS_REQUESTS_PER_RUN: "36"
           MAX_TAVILY_SEARCHES_PER_RUN: "9"
           MAX_QUESTIONS_PER_RUN: "3"
+          # Step 33: unset, as now: the Fall 2026 Cup (33108), 3 questions a day. CUP_PROJECT (a project id that
+          # must check out as a Metaculus Cup season) moves the Cup; with TOURNAMENT_ENABLED "true" the Cup takes
+          # CUP_QUESTIONS_WITH_TOURNAMENT questions (default 1) and a smaller share of the free quotas.
+          CUP_PROJECT: ${{ vars.CUP_PROJECT }}
+          TOURNAMENT_ENABLED: ${{ vars.TOURNAMENT_ENABLED }}
+          CUP_QUESTIONS_WITH_TOURNAMENT: ${{ vars.CUP_QUESTIONS_WITH_TOURNAMENT }}
           # v5.0: MAX_LLM_CALLS_PER_RUN is the total across providers; the per-provider
           # caps below keep each one at least 15 requests a day under its free limit
           # (providers.py has the limits and the per-day caps). Azure is the student
@@ -110,3 +127,10 @@ jobs:
         with:
           path: .provider_usage.json
           key: provider-usage-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Save AskNews ledger
+        if: always() && steps.guard.outputs.skip != 'true' && hashFiles('.asknews_usage_cup.json') != ''
+        uses: actions/cache/save@v6
+        continue-on-error: true
+        with:
+          path: .asknews_usage_cup.json
+          key: asknews-cup-${{ github.run_id }}-${{ github.run_attempt }}

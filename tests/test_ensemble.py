@@ -19,6 +19,7 @@ sys.path.insert(0, str(REPO_ROOT))
 import offline_env  # noqa: E402, F401  (before main: keeps the real Tavily key out)
 import critic  # noqa: E402
 import exa_news  # noqa: E402
+import asknews_budget  # noqa: E402
 import main  # noqa: E402
 import providers  # noqa: E402
 from bot_helpers import (  # noqa: E402
@@ -250,9 +251,8 @@ class BudgetTest(unittest.TestCase):
         self.assertEqual(per_question, 13)
         self.assertEqual(env["MAX_LLM_CALLS_PER_RUN"], 60)
         self.assertGreaterEqual(env["MAX_LLM_CALLS_PER_RUN"], questions * (per_question + self.DRAFTS_PER_QUESTION))
-        self.assertEqual(
-            env["MAX_ASKNEWS_CALLS_PER_RUN"], questions * main.MAX_ASKNEWS_CALLS_PER_QUESTION
-        )
+        # Step 33: the Cup searches AskNews latest news only (1 call a question), under its share of the plan.
+        self.assertEqual(env["MAX_ASKNEWS_CALLS_PER_RUN"], questions * asknews_budget.PER_QUESTION["cup"])
         self.assertLessEqual(main.ASKNEWS_CALLS_PER_QUESTION, main.MAX_ASKNEWS_CALLS_PER_QUESTION)
         self.assertLessEqual(main.MAX_ASKNEWS_CALLS_PER_QUESTION, 7)
         self.assertLessEqual(env["MAX_ASKNEWS_CALLS_PER_RUN"] * 31, self.ASKNEWS_PER_MONTH)

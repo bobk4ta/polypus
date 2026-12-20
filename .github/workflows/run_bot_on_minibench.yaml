@@ -6,15 +6,19 @@ name: Forecast on MiniBench
 # .../actions/workflows/run_bot_on_minibench.yaml/dispatches with {"ref":"main"}.
 # No GitHub schedule: it started the Cup's backup 6-13 hours late, and
 # MiniBench questions are open for 3 hours.
+# Step 33: the same check also looks at the FutureEval seasonal tournament, only while the repository
+# variable TOURNAMENT_ENABLED is "true", on the project in TOURNAMENT_PROJECT once it checks out as a
+# seasonal bot tournament (tournament.py); same file and dispatch URL, so the cron-job.org jobs stay.
 on:
   workflow_dispatch:
     inputs:
       target:
-        description: "minibench (the active round) or bot-testing-area (one question: a live check of the same code)"
+        description: "minibench (the active round, and the seasonal tournament when enabled), bot-testing-area or tournament-test (one bot-testing-area question: a live check of the MiniBench / tournament path)"
         type: choice
         options:
           - minibench
           - bot-testing-area
+          - tournament-test
         default: minibench
       check_only:
         description: "Run only the cheap check (counts and post ids; nothing is forecast)"
@@ -32,9 +36,9 @@ concurrency:
 
 jobs:
   minibench_job:
-    # Off unless the repository variable MINIBENCH_ENABLED is "true": a skipped job uses no
-    # runner and no Actions minutes. The bot-testing-area check and a check-only run go regardless.
-    if: vars.MINIBENCH_ENABLED == 'true' || inputs.target == 'bot-testing-area' || inputs.check_only
+    # Off unless the repository variable MINIBENCH_ENABLED or TOURNAMENT_ENABLED is "true": a skipped job
+    # uses no runner and no Actions minutes. The live checks and a check-only run go regardless.
+    if: vars.MINIBENCH_ENABLED == 'true' || vars.TOURNAMENT_ENABLED == 'true' || inputs.target == 'bot-testing-area' || inputs.target == 'tournament-test' || inputs.check_only
     runs-on: ubuntu-24.04 # pinned for the season, as the other workflows
     timeout-minutes: 55 # a run takes no new question after 45 minutes (minibench.MAX_RUN_MINUTES)
     permissions:
@@ -52,6 +56,9 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           METACULUS_TOKEN: ${{ secrets.METACULUS_TOKEN }}
           TARGET: ${{ inputs.target || 'minibench' }}
+          MINIBENCH_ENABLED: ${{ vars.MINIBENCH_ENABLED }}
+          TOURNAMENT_ENABLED: ${{ vars.TOURNAMENT_ENABLED }}
+          TOURNAMENT_PROJECT: ${{ vars.TOURNAMENT_PROJECT }}
       - uses: actions/setup-python@v7
         if: steps.check.outputs.run == 'true' && !inputs.check_only
         with:
@@ -78,6 +85,15 @@ jobs:
             .minibench_pending.json
           key: minibench-state-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: minibench-state-
+      # Step 33: the AskNews ledger (asknews_budget.py), its own cache so MiniBench's state above is untouched.
+      - name: Restore AskNews ledger
+        if: steps.check.outputs.run == 'true' && !inputs.check_only
+        uses: actions/cache/restore@v6
+        continue-on-error: true
+        with:
+          path: .asknews_usage.json
+          key: asknews-workflow-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: asknews-workflow-
       # stdout and stderr go to /dev/null; file descriptor 3 (this step's log) gets only the
       # content-free lines of minibench.SafeLog. ALLOW_SCORED_TOURNAMENTS is never set here.
       - name: Run MiniBench
@@ -87,7 +103,11 @@ jobs:
         env:
           TARGET: ${{ inputs.target || 'minibench' }}
           MINIBENCH_RUN_MINUTES: ${{ steps.check.outputs.budget_minutes }}
-          MINIBENCH_MAX_QUESTIONS: ${{ inputs.target == 'bot-testing-area' && '1' || '' }}
+          MINIBENCH_BUDGET_MINUTES: ${{ steps.check.outputs.minibench_budget_minutes }}
+          MINIBENCH_MAX_QUESTIONS: ${{ (inputs.target == 'bot-testing-area' || inputs.target == 'tournament-test') && '1' || '' }}
+          MINIBENCH_ENABLED: ${{ vars.MINIBENCH_ENABLED }}
+          TOURNAMENT_ENABLED: ${{ vars.TOURNAMENT_ENABLED }}
+          TOURNAMENT_PROJECT: ${{ vars.TOURNAMENT_PROJECT }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           METACULUS_TOKEN: ${{ secrets.METACULUS_TOKEN }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
@@ -97,13 +117,17 @@ jobs:
           EXA_API_KEY: ${{ secrets.EXA_API_KEY }}
           AZURE_OPENAI_API_KEY: ${{ secrets.AZURE_OPENAI_API_KEY }}
           AZURE_OPENAI_ENDPOINT: ${{ secrets.AZURE_OPENAI_ENDPOINT }}
+          # Step 33: empty until the owner adds the secret (bot-maker plan, ~2027-01-01); every request is
+          # checked against .asknews_usage.json (asknews_budget.py: hard stop under the plan).
+          ASKNEWS_API_KEY: ${{ secrets.ASKNEWS_API_KEY }}
+          ASKNEWS_LEDGER_FILE: ".asknews_usage.json"
           # Per-run caps. The binding limits are MiniBench's shares (minibench.SHARES per provider
           # day, Groq 60,000 tokens a day, Azure $0.50 a day, Exa 2,250 and Tavily 450 a month),
           # counted from its ledger, and statelessly from its forecasts for any forecast the ledger
           # does not know (step 29); these only bound one run.
           MAX_LLM_CALLS_PER_RUN: "200"
           MAX_METACULUS_REQUESTS_PER_RUN: "120"
-          MAX_ASKNEWS_CALLS_PER_RUN: "0" # AskNews is not used on MiniBench
+          MAX_ASKNEWS_CALLS_PER_RUN: "36" # asknews_budget.PER_RUN["workflow"]; 0 calls while no key is set
           MAX_NEWS_REQUESTS_PER_RUN: "48"
           MAX_TAVILY_SEARCHES_PER_RUN: "45"
           MAX_OPENROUTER_CALLS_PER_RUN: "12"
@@ -129,3 +153,10 @@ jobs:
             .minibench_searches.json
             .minibench_pending.json
           key: minibench-state-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Save AskNews ledger
+        if: always() && steps.check.outputs.run == 'true' && !inputs.check_only && hashFiles('.asknews_usage.json') != ''
+        uses: actions/cache/save@v6
+        continue-on-error: true
+        with:
+          path: .asknews_usage.json
+          key: asknews-workflow-${{ github.run_id }}-${{ github.run_attempt }}

@@ -810,11 +810,12 @@ class CheapCheckTest(unittest.TestCase):
         self.assertGreater(left, 600)
 
     def test_standard_library_only(self) -> None:
-        for name in ("minibench.py", "minibench_check.py"):
+        # Step 33: tournament.py (imported by the check) and asknews_budget.py are standard library only too.
+        for name in ("minibench.py", "minibench_check.py", "tournament.py", "asknews_budget.py"):
             tree = ast.parse((REPO_ROOT / name).read_text())
             modules = {a.name.split(".")[0] for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
             modules |= {n.module.split(".")[0] for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) and n.module}
-            self.assertLessEqual(modules - {"minibench"}, set(sys.stdlib_module_names), name)
+            self.assertLessEqual(modules - {"minibench", "tournament"}, set(sys.stdlib_module_names), name)
 
     def test_the_check_comes_before_any_setup(self) -> None:
         mb = yaml.safe_load((WORKFLOWS / "run_bot_on_minibench.yaml").read_text())
@@ -822,12 +823,14 @@ class CheapCheckTest(unittest.TestCase):
         steps = job["steps"]
         check = next(i for i, s in enumerate(steps) if s.get("id") == "check")
         self.assertEqual(steps[check]["run"], "python3 minibench_check.py")
-        self.assertEqual(set(steps[check]["env"]), {"GITHUB_TOKEN", "METACULUS_TOKEN", "TARGET"})
+        self.assertEqual(set(steps[check]["env"]), {"GITHUB_TOKEN", "METACULUS_TOKEN", "TARGET", "MINIBENCH_ENABLED",
+                                                     "TOURNAMENT_ENABLED", "TOURNAMENT_PROJECT"})  # step 33: variables only
         for step in steps[:check]:
             self.assertEqual(step.get("uses"), "actions/checkout@v7")
         for step in steps[check + 1:]:
             self.assertIn("steps.check.outputs.run == 'true'", step.get("if", ""))
-        self.assertEqual(job["if"], "vars.MINIBENCH_ENABLED == 'true' || inputs.target == 'bot-testing-area' || inputs.check_only")
+        self.assertEqual(job["if"], "vars.MINIBENCH_ENABLED == 'true' || vars.TOURNAMENT_ENABLED == 'true' || "
+                                    "inputs.target == 'bot-testing-area' || inputs.target == 'tournament-test' || inputs.check_only")
         for step in steps[check + 1:]:
             self.assertIn("!inputs.check_only", step["if"])
         self.assertEqual(job["permissions"], {"actions": "read", "contents": "read"})
@@ -931,7 +934,7 @@ class CupUnchangedByStep26Test(unittest.TestCase):
 
 
 # sha256 of the Cup workflow file in this repository.
-CUP_WORKFLOW_SHA256 = "e6887073334e64d5dbc3be9b57b171bd2612d9a98798a503613add78b0c2ff8e"
+CUP_WORKFLOW_SHA256 = "36b2537e0a83ad4b7e2ebf72b6b1fc9dc77b22c417bf88e1a88b0d1a599116bb"
 
 
 if __name__ == "__main__":

@@ -13,6 +13,7 @@ import sys
 import warnings
 from typing import Any, Mapping, Sequence
 
+import tournament
 from providers import ProviderRegistry, provider_of
 
 
@@ -159,7 +160,8 @@ def asknews_request_cost(path: str, params: dict[str, str]) -> int:
 
 # The only projects the bot may forecast on unless ALLOW_SCORED_TOURNAMENTS=1.
 # Keeps it out of the scored bot tournaments (FutureEval, MiniBench, Market
-# Pulse). Update the Metaculus Cup entry when the season rotates.
+# Pulse). Step 33: the Cup entry follows the CUP_PROJECT setting (set_cup_project,
+# after tournament.check_cup_project); 33108 until it is set.
 ALLOWED_PROJECTS: dict[int, str] = {
     32977: "bot-testing-area",
     33108: "metaculus-cup-fall-2026",
@@ -176,6 +178,9 @@ MINIBENCH_SLUG = "minibench"  # always the active two-week round
 # bot-testing-area.
 MINIBENCH_TEST_TARGET = "bot-testing-area"
 MINIBENCH_TARGETS = (MINIBENCH_SLUG, MINIBENCH_TEST_TARGET)
+# Step 33: the targets of `--mode minibench` (the combined MiniBench and tournament run): the scheduled one
+# ("minibench": MiniBench and, when enabled, the seasonal tournament) and the two live checks.
+MINIBENCH_RUN_TARGETS = (*MINIBENCH_TARGETS, tournament.TEST_TARGET)
 # Every FutureEval seasonal tournament (the earlier AIB seasons included): never a MiniBench project.
 FUTUREEVAL_PROJECT_IDS = frozenset({32506, 32627, 32721, 32813, 32916, 33022, 33121})
 _SCORED_SLUG_WORDS = ("futureeval", "aib", "market-pulse", "q1-ai", "q2-ai", "q3-ai", "q4-ai")
@@ -242,6 +247,72 @@ def require_minibench_question(
             f"Refusing to forecast on {page_url} on the MiniBench path ({target}): default project "
             f"{default_project_id}, tournaments {list(tournament_slugs)}"
         )
+
+
+# Step 33: the FutureEval seasonal tournament path (`main.py --mode minibench`, when TOURNAMENT_ENABLED is
+# "true"), locked to the one project that tournament.check_tournament_project accepted from the
+# TOURNAMENT_PROJECT setting, or to bot-testing-area for its live check (tournament.TEST_STAND_IN).
+TOURNAMENT_TEST_TARGET = tournament.TEST_TARGET
+
+
+def require_tournament_question(
+    page_url: str,
+    default_project_id: int | None,
+    tournament_slugs: Sequence[str],
+    project: "tournament.Project | None",
+) -> None:
+    """
+    The seasonal tournament path's lock. `project` is what tournament.check_tournament_project returned
+    (checked again here: slug and name patterns, never an allowlisted, test or MiniBench project), or the
+    bot-testing-area stand-in. The question's default project must be that project and every tournament
+    it is listed in must be that project's slug (a forecast counts in all of them). ALLOW_SCORED_TOURNAMENTS
+    plays no part.
+    """
+    if project is None:
+        raise ScoredTournamentRefused(f"Refusing {page_url}: no checked tournament project")
+    if project.test:
+        ok = project.id == tournament.TEST_PROJECT and project.slug == tournament.TEST_SLUG
+    else:
+        slug_m = tournament.SEASON_SLUG.fullmatch(project.slug)
+        name_m = tournament.SEASON_NAME.fullmatch(project.name)
+        ok = (
+            slug_m is not None
+            and name_m is not None
+            and slug_m.group(1) == name_m.group(1).lower()
+            and slug_m.group(2) == name_m.group(2)
+            and project.id not in ALLOWED_PROJECTS
+            and project.id not in tournament.NEVER
+            and project.slug != MINIBENCH_SLUG
+        )
+    outside = [s for s in tournament_slugs if s != project.slug]
+    if not ok or default_project_id is None or default_project_id != project.id or outside:
+        raise ScoredTournamentRefused(
+            f"Refusing to forecast on {page_url} on the tournament path: default project {default_project_id}, "
+            f"tournaments {list(tournament_slugs)}, allowed project {project.id}"
+        )
+
+
+def set_cup_project(project: "tournament.Project") -> None:
+    """
+    Step 33: the Cup's project from the CUP_PROJECT setting, once tournament.check_cup_project accepted it:
+    it replaces the Fall 2026 Cup in ALLOWED_PROJECTS (bot-testing-area stays). Checked again here.
+    """
+    slug_m = tournament.CUP_SLUG.fullmatch(project.slug)
+    name_m = tournament.CUP_NAME.fullmatch(project.name)
+    if (
+        project.test
+        or slug_m is None
+        or name_m is None
+        or slug_m.group(1) != name_m.group(1).lower()
+        or slug_m.group(2) != name_m.group(2)
+        or project.id in tournament.NEVER
+        or project.id in FUTUREEVAL_PROJECT_IDS
+    ):
+        raise ScoredTournamentRefused(f"Refusing Cup project {project.id}: it does not check out as a Metaculus Cup")
+    for project_id, slug in list(ALLOWED_PROJECTS.items()):
+        if tournament.CUP_SLUG.fullmatch(slug):
+            del ALLOWED_PROJECTS[project_id]
+    ALLOWED_PROJECTS[project.id] = project.slug
 
 
 def tavily_configured() -> bool:
@@ -402,6 +473,8 @@ class RunGuards:
         self.metaculus_rate_limited = False
         self._last_metaculus_request = 0.0
         self._asknews_calls_at_question_start = 0
+        # Step 33: asknews_budget.Account (monthly and seasonal allotments), set by main.py; None: per-run caps only.
+        self.asknews_account: Any = None
 
     def asknews_calls_remaining(self) -> int:
         return self.max_asknews_calls - self.asknews_calls
@@ -578,6 +651,13 @@ class RunGuards:
                 f"AskNews call cap of {per_question} per question reached "
                 f"({question_calls} used, request costs {cost})"
             )
+        # Step 33: the monthly / seasonal ledger (asknews_budget.Account) has the last word: it refuses a
+        # request that would pass the workflow's allotment, so the plan can never bill.
+        if self.asknews_account is not None:
+            reason = self.asknews_account.refusal(cost)
+            if reason is not None:
+                raise AskNewsBudgetExceeded(reason)
+            self.asknews_account.spend(cost)
         self.asknews_calls += cost
         logging.getLogger(__name__).info(
             f"AskNews calls {self.asknews_calls}/{self.max_asknews_calls} (+{cost} for {url.path})"

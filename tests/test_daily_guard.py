@@ -204,9 +204,13 @@ class WorkflowTest(unittest.TestCase):
         for step in steps[guard_index + 1:]:
             # Every later step is skipped by the guard (the ledger save also runs after a failed bot step).
             self.assertIn("steps.guard.outputs.skip != 'true'", step["if"])
-        self.assertIn("main.py", steps[-2]["run"])
-        self.assertEqual(steps[-1]["uses"], "actions/cache/save@v6")
-        self.assertEqual(steps[-1]["if"], "always() && steps.guard.outputs.skip != 'true'")
+        # Step 33: the bot step, then the ledger saves (the provider ledger, then the Cup's AskNews ledger).
+        bot = next(i for i, step in enumerate(steps) if "main.py" in step.get("run", ""))
+        self.assertEqual(len(steps) - bot, 3)
+        for step in steps[bot + 1:]:
+            self.assertEqual(step["uses"], "actions/cache/save@v6")
+            self.assertTrue(step["if"].startswith("always() && steps.guard.outputs.skip != 'true'"))
+        self.assertEqual(steps[bot + 1]["if"], "always() && steps.guard.outputs.skip != 'true'")
 
 
 if __name__ == "__main__":

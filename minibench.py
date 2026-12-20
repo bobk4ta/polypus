@@ -34,7 +34,10 @@ from zoneinfo import ZoneInfo
 SOFIA = ZoneInfo("Europe/Sofia")
 PACIFIC = ZoneInfo("America/Los_Angeles")
 
-TARGETS = ("minibench", "bot-testing-area")
+# Step 33: "minibench" is the scheduled check (MiniBench and, when enabled, the seasonal tournament);
+# "bot-testing-area" and "tournament-test" are the live checks of the MiniBench and tournament paths.
+TARGETS = ("minibench", "bot-testing-area", "tournament-test")
+SOURCES = ("minibench", "tournament")
 
 # ---------------------------------------------------------------- the Cup comes first
 
@@ -398,11 +401,16 @@ def my_minibench_forecast_times(posts: Iterable[Mapping[str, Any]]) -> list[date
     return [when for _, when in my_minibench_forecasts(posts)]
 
 
-def my_minibench_forecasts(posts: Iterable[Mapping[str, Any]]) -> list[tuple[int, datetime]]:
-    """(post id, time) of each of this bot's forecasts on MiniBench questions (any round)."""
+def my_minibench_forecasts(posts: Iterable[Mapping[str, Any]], also: Iterable[int] = ()) -> list[tuple[int, datetime]]:
+    """
+    (post id, time) of each of this bot's forecasts on MiniBench questions (any round) and, step 33, on the
+    projects in `also` (the seasonal tournament while it is on: it shares MiniBench's quotas).
+    """
     found = []
+    extra = set(also)
     for post in posts:
-        if not is_minibench_project((post.get("projects") or {}).get("default_project")):
+        project = (post.get("projects") or {}).get("default_project")
+        if not is_minibench_project(project) and (project or {}).get("id") not in extra:
             continue
         for question in _questions(post):
             for entry in forecast_entries(question):
@@ -525,9 +533,10 @@ class OpenQuestion:
     forecast: bool
     known: bool = True  # False: the listing did not say whether this bot forecast it (never selected)
     single: bool = True  # False: one question of a group post, which the bot cannot forecast (never selected)
+    source: str = "minibench"  # step 33: "minibench" or "tournament" (the seasonal tournament)
 
 
-def open_questions(posts: Iterable[Mapping[str, Any]], now: datetime) -> list[OpenQuestion]:
+def open_questions(posts: Iterable[Mapping[str, Any]], now: datetime, source: str = "minibench") -> list[OpenQuestion]:
     """Ids and times only (titles and texts are never read) of the open questions in a listing."""
     found = []
     for post in posts:
@@ -545,19 +554,23 @@ def open_questions(posts: Iterable[Mapping[str, Any]], now: datetime) -> list[Op
                     forecast=has_my_forecast(question),
                     known=forecast_state_known(question),
                     single=bool(post.get("question")),
+                    source=source,
                 )
             )
     return found
 
 
 def to_forecast(questions: Iterable[OpenQuestion], now: datetime, skip: Iterable[int] = ()) -> list[OpenQuestion]:
-    """Open questions without this bot's forecast, closing soonest first; never one already forecast."""
+    """
+    Open questions without this bot's forecast, closing soonest first (step 33: across MiniBench and the
+    seasonal tournament; on equal closing times the tournament first); never one already forecast.
+    """
     skipped = set(skip)
     # A post with a forecast on any of its questions is left out whole (MiniBench posts are single
     # questions; a group post is never half-forecast and then forecast again).
     forecast_posts = {q.post_id for q in questions if q.forecast or not q.known}
     chosen: dict[int, OpenQuestion] = {}
-    for q in sorted(questions, key=lambda q: (q.close_time, q.post_id)):
+    for q in sorted(questions, key=lambda q: (q.close_time, q.source != "tournament", q.post_id)):
         if q.post_id in forecast_posts or q.post_id in skipped or q.post_id in chosen or not q.single:
             continue  # group posts: forecasting-tools fetches single-question posts only (step 29)
         if q.close_time - now >= QUESTION_MIN_TIME_TO_CLOSE:
@@ -656,6 +669,8 @@ class RunStats:
     drafts_per_forecast: dict[int, int] = field(default_factory=dict)
     drafts_by_provider: dict[str, int] = field(default_factory=dict)
     draft_targets: dict[int, int] = field(default_factory=dict)  # step 30: draft target -> forecasts
+    by_source: dict[str, int] = field(default_factory=dict)  # step 33: forecasts per source
+    tournament: str = "off"  # step 33: "off", "on" or "test"
     critic_used: int = 0
     comments_posted: int = 0
     comments_pending: list[int] = field(default_factory=list)
@@ -686,7 +701,8 @@ class RunStats:
             f"### MiniBench run ({_safe_value(self.target)})",
             f"- Questions open: {self.open_questions}; already forecast by this bot: {self.already_forecast}"
             + (f"; forecast state not given by the listing (left alone): {self.state_unknown}" if self.state_unknown else ""),
-            f"- Forecast now: {len(self.forecast_now)} (posts {_safe_value(self.forecast_now)})",
+            f"- Forecast now: {len(self.forecast_now)} (posts {_safe_value(self.forecast_now)}); by source "
+            f"{_safe_value(self.by_source)}; seasonal tournament {_safe_value(self.tournament)}",
             f"- Postponed: {len(self.postponed)} (posts {_safe_value(self.postponed)}; why {_safe_value(self.postponed_why)})",
             f"- Too close to their close to start: {self.too_late}",
             f"- Failed: {sum(self.failed.values())} by error type {_safe_value(self.failed)} (posts {_safe_value(self.failed_posts)})",
