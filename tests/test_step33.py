@@ -305,6 +305,9 @@ class FakeGitHub:
     def cup_runs(self):
         return []
 
+    def is_public(self):
+        return False
+
     def month_runs(self, now):
         start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
         return [{"status": "completed", "conclusion": "success", "run_started_at": start.isoformat(),
@@ -417,7 +420,7 @@ class CombinedRunTest(unittest.TestCase):
         self.locks: list[str] = []
 
     def run_both(self, mb_posts, t_posts, project=SPRING_PROJECT, target="minibench", minibench_budget=None, ledger=None,
-            asknews=None):
+            asknews=None, question_minutes=None):
         bot, guards = s29.build_bot(self.fake, ledger=ledger or s29.ledger_with(), forecasts=[])
         guards.providers.off["openrouter"] = "test"  # offline, OpenRouter can only fail
         mb_project = s29.MB_PROJECT
@@ -463,6 +466,7 @@ class CombinedRunTest(unittest.TestCase):
                 bot, Client(), guards, target, 45, log, minibench.PendingComments(None), minibench.SearchLedger(None),
                 now=lambda: s29.NOW, clock=lambda: float(next(clock)), sleep=lambda s: None, cup_active=lambda: False,
                 tournament_project=project, minibench_budget_minutes=minibench_budget, asknews=asknews,
+                question_minutes=question_minutes,
             ))
         self.assertTrue(mb_project)
         return stats, log, bot, guards
@@ -480,6 +484,13 @@ class CombinedRunTest(unittest.TestCase):
         for line in log.lines:
             self.assertNotIn(SECRET, line)
             self.assertNotIn("Probability", line)
+
+    def test_only_tournament_questions_minutes_are_kept(self) -> None:  # step 34
+        kept = minibench.QuestionMinutes(None)
+        stats, _, _, _ = self.run_both([listing(46909, s29.MB_PROJECT, 150)], [listing(60007, SPRING, 90)], question_minutes=kept)
+        self.assertEqual(stats.by_source, {"minibench": 1, "tournament": 1})
+        self.assertEqual(len(kept.minutes), 1)
+        self.assertGreater(kept.minutes[0], 0)
 
     def test_without_a_project_the_tournament_is_not_listed(self) -> None:
         mb = [listing(46903, s29.MB_PROJECT, 150)]

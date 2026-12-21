@@ -320,9 +320,9 @@ class BudgetTest(unittest.TestCase):
                     self.assertIn(f"{key}: ${{{{ secrets.{key} }}}}", text)
             self.assertIn('PROVIDER_LEDGER_FILE: ".provider_usage.json"', text)
             job = yaml.safe_load(text)["jobs"]["forecast_job"]
-            uses = [step.get("uses") for step in job["steps"]]
-            self.assertIn("actions/cache/restore@v6", uses)
-            self.assertEqual(uses[-1], "actions/cache/save@v6")
+            uses = [step.get("uses", "").split("@")[0] for step in job["steps"]]  # versions: test_step34
+            self.assertIn("actions/cache/restore", uses)
+            self.assertEqual(uses[-1], "actions/cache/save")
             for step in job["steps"]:
                 if str(step.get("uses", "")).startswith("actions/cache/"):
                     self.assertTrue(step["continue-on-error"])  # a cache problem never fails the run

@@ -5,7 +5,8 @@ workflow run goes on to forecast:
 
 1. not between 08:50 and 09:40 Sofia time (the 09:07 Cup run);
 2. no Cup run queued, waiting or in progress;
-3. enough of the month's Actions minutes left for MiniBench (minibench.forecasting_minutes_left);
+3. enough of the month's Actions minutes left for MiniBench (minibench.forecasting_minutes_left; step 34:
+   not asked in a public repository, whose minutes are free);
 4. at least one open question of the target without this bot's forecast, or a recent
    forecast of this bot that has no private comment yet.
 
@@ -15,7 +16,10 @@ tournament named by TOURNAMENT_PROJECT, after that project checks out (tournamen
 a refused project is skipped and logged, MiniBench goes on). "tournament-test" is the tournament path's
 live check on bot-testing-area. The tournament has first claim on the month's minutes: MiniBench
 forecasts only beyond the minutes kept for the tournament questions still expected
-(`minibench_budget_minutes`).
+(`minibench_budget_minutes`), counted at the measured average per question (tournament.minutes_per_question).
+
+Step 34: outside the Cup's repository the Cup's runs are read from CUP_REPO with CUP_GUARD_TOKEN
+(minibench.cup_github); if they can't be read, nothing is forecast.
 
 Prints and writes to the job summary only counts, post ids, timings and reasons; never a
 title, text or forecast. Writes `run`, `budget_minutes` and `reason` to $GITHUB_OUTPUT.
@@ -66,7 +70,8 @@ def sources(target: str, env, metaculus: minibench.Metaculus, log: SafeLog) -> l
 
 
 def decide(now: datetime, target: str, github: minibench.GitHub | None, metaculus: minibench.Metaculus,
-           log: SafeLog, env=None) -> dict[str, str]:
+           log: SafeLog, env=None, cup: minibench.GitHub | None = None) -> dict[str, str]:
+    """`github`: this repository (its minutes); `cup`: where the Cup runs (default: this repository)."""
     env = os.environ if env is None else env
     out = {"run": "false", "budget_minutes": "0", "minibench_budget_minutes": "0", "reason": ""}
 
@@ -79,13 +84,23 @@ def decide(now: datetime, target: str, github: minibench.GitHub | None, metaculu
         return stop("cup-window-0850-0940-sofia")
     budget = minibench.MAX_RUN_MINUTES
     month_left: int | None = None
+    cup = cup or github
+    if cup is not None:
+        try:
+            if minibench.cup_run_active(cup.cup_runs()):
+                return stop("cup-run-queued-or-running")
+        except HttpFailure as e:
+            return stop(f"cup-guard-{e.kind}")
+        log("check-cup-guard", ok=True)
     if github is not None:
         try:
-            if minibench.cup_run_active(github.cup_runs()):
-                return stop("cup-run-queued-or-running")
-            runs = github.month_runs(now)
+            public = github.is_public()
+            runs = [] if public else github.month_runs(now)
         except HttpFailure as e:
             return stop(f"github-api-{e.kind}")
+    if github is not None and public:
+        log("check-minutes", guard="skipped-public-repository")
+    elif github is not None:
         used = sum(minibench.billed_minutes(run, now) for run in runs)
         left = minibench.forecasting_minutes_left(used, now)
         log("check-minutes", used_this_month=used, forecasting_minutes_left=left)
@@ -118,9 +133,12 @@ def decide(now: datetime, target: str, github: minibench.GitHub | None, metaculu
     tournament_todo = [q for q in todo if q.source == "tournament"]
     minibench_budget = budget
     if month_left is not None and any(source == "tournament" for source, _, _ in listed) and target == "minibench":
-        reserve = tournament.minutes_reserve(now, len(tournament_todo))
+        measured = minibench.QuestionMinutes(env.get("MINIBENCH_MINUTES_FILE")).minutes
+        per_question = tournament.minutes_per_question(measured)
+        reserve = tournament.minutes_reserve(now, len(tournament_todo), per_question)
         minibench_budget = min(budget, month_left - reserve)
-        log("check-minutes-tournament", reserved=reserve, minibench_minutes_left=max(minibench_budget, 0))
+        log("check-minutes-tournament", reserved=reserve, minibench_minutes_left=max(minibench_budget, 0),
+            per_question=per_question, measured=len(measured))
     commented = {int(c["on_post"]) for c in comments.get("results") or [] if c.get("on_post") is not None}
     recent = now - timedelta(hours=COMMENT_CHECK_HOURS)
     missing = sorted(
@@ -165,7 +183,13 @@ def main() -> int:
     github = minibench.GitHub(gh_token, repo) if gh_token and repo else None
     # Step 33: up to 3 pages per source, the project check, /users/me and the comments.
     metaculus = minibench.Metaculus(os.getenv("METACULUS_TOKEN", ""), max_requests=12)
-    out = decide(now, target, github, metaculus, log)
+    try:
+        cup = minibench.cup_github(os.environ)
+    except HttpFailure as e:
+        out = {"run": "false", "budget_minutes": "0", "minibench_budget_minutes": "0", "reason": f"cup-guard-{e.kind}"}
+        log("check-decision", run=False, reason=out["reason"])
+    else:
+        out = decide(now, target, github, metaculus, log, cup=cup)
     if os.getenv("GITHUB_OUTPUT"):
         with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
             for key, value in out.items():

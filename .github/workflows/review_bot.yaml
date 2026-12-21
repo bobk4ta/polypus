@@ -14,22 +14,26 @@ concurrency:
   group: ${{ github.workflow }}
   cancel-in-progress: false
 
+permissions:
+  contents: read # checkout; nothing else
+
 # Scores how the bot's resolved forecasts turned out. Read-only: it makes no
 # forecasts, spends nothing on LLMs, and publishes nothing.
 # The weekly run is off by default: set the repository variable REVIEW_BOT_ENABLED to
 # true to turn it on. Running it by hand always works.
 jobs:
   review_job:
-    if: vars.REVIEW_BOT_ENABLED == 'true' || github.event_name == 'workflow_dispatch'
+    # Step 34: runs only in the owner's private repository; anywhere else, this one included, the job is skipped, even if the workflow is enabled there.
+    if: github.repository == 'owner/private-repository' && (vars.REVIEW_BOT_ENABLED == 'true' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-24.04 # pinned for the season (ubuntu-latest is moving to 26.04)
     steps:
       - name: Check out repository
-        uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.11"
       - name: Install uv
-        uses: astral-sh/setup-uv@v10.3.0
+        uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
         with:
           version: "0.13.1"
       - name: Install dependencies
@@ -45,7 +49,7 @@ jobs:
       - name: Show the summary in the run page
         run: cat review.md >> $GITHUB_STEP_SUMMARY
       - name: Keep the review
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: review
           path: |

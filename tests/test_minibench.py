@@ -764,6 +764,9 @@ class FakeGitHub:
     def month_runs(self, now):
         return self._month
 
+    def is_public(self):
+        return False
+
 
 class CheapCheckTest(unittest.TestCase):
     def decide(self, mc, gh=None, now=NOW):
@@ -824,13 +827,16 @@ class CheapCheckTest(unittest.TestCase):
         check = next(i for i, s in enumerate(steps) if s.get("id") == "check")
         self.assertEqual(steps[check]["run"], "python3 minibench_check.py")
         self.assertEqual(set(steps[check]["env"]), {"GITHUB_TOKEN", "METACULUS_TOKEN", "TARGET", "MINIBENCH_ENABLED",
-                                                     "TOURNAMENT_ENABLED", "TOURNAMENT_PROJECT"})  # step 33: variables only
-        for step in steps[:check]:
-            self.assertEqual(step.get("uses"), "actions/checkout@v7")
+                                                     "TOURNAMENT_ENABLED", "TOURNAMENT_PROJECT",  # step 33: variables only
+                                                     "CUP_REPO", "CUP_GUARD_TOKEN", "MINIBENCH_MINUTES_FILE"})  # step 34
+        # Step 34: the checkout, then the small cache with the measured minutes (numbers only).
+        self.assertEqual([step["uses"].split("@")[0] for step in steps[:check]], ["actions/checkout", "actions/cache/restore"])
+        self.assertEqual(steps[check - 1]["with"]["path"], ".minibench_minutes.json")
         for step in steps[check + 1:]:
             self.assertIn("steps.check.outputs.run == 'true'", step.get("if", ""))
-        self.assertEqual(job["if"], "vars.MINIBENCH_ENABLED == 'true' || vars.TOURNAMENT_ENABLED == 'true' || "
-                                    "inputs.target == 'bot-testing-area' || inputs.target == 'tournament-test' || inputs.check_only")
+        self.assertEqual(job["if"], "vars.BOT_WORKFLOW_HOME == github.repository && ("
+                                    "vars.MINIBENCH_ENABLED == 'true' || vars.TOURNAMENT_ENABLED == 'true' || "
+                                    "inputs.target == 'bot-testing-area' || inputs.target == 'tournament-test' || inputs.check_only)")
         for step in steps[check + 1:]:
             self.assertIn("!inputs.check_only", step["if"])
         self.assertEqual(job["permissions"], {"actions": "read", "contents": "read"})
@@ -934,7 +940,7 @@ class CupUnchangedByStep26Test(unittest.TestCase):
 
 
 # sha256 of the Cup workflow file in this repository.
-CUP_WORKFLOW_SHA256 = "36b2537e0a83ad4b7e2ebf72b6b1fc9dc77b22c417bf88e1a88b0d1a599116bb"
+CUP_WORKFLOW_SHA256 = "36f601c359b3388d47912c6cb4a5f9b153c4c096db2e24d9be92691476cfe2ee"
 
 
 if __name__ == "__main__":

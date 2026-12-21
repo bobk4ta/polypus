@@ -26,9 +26,10 @@ from __future__ import annotations
 
 import math
 import re
+import statistics
 from dataclasses import dataclass, field
 from datetime import datetime, time as dtime, timedelta, timezone
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 from zoneinfo import ZoneInfo
 
 # ---------------------------------------------------------------- projects
@@ -213,8 +214,13 @@ RESERVE_TAVILY = 3
 QUESTIONS_PER_DAY_RESERVE = 6.0
 QUESTIONS_PER_DAY_MONTH = 4.0
 # Billed Actions minutes a tournament question takes when a run starts for it alone (setup ~2, the
-# question 4-7, rounded up per job).
+# question 4-7, rounded up per job). Used until enough questions are measured (step 34).
 MINUTES_PER_QUESTION = 8
+# Step 34: with at least MINUTES_MIN_SAMPLES measured tournament questions, their average plus the setup, never
+# under the floor (the quickest question measured, 2.6 minutes, was a job of about 4 billed minutes).
+MINUTES_SETUP = 2
+MINUTES_MIN_SAMPLES = 5
+MINUTES_FLOOR = 5
 
 PACIFIC = ZoneInfo("America/Los_Angeles")
 UTC = ZoneInfo("UTC")
@@ -275,6 +281,13 @@ def share_reserve(now: datetime, todo: int) -> Reserve:
     )
 
 
-def minutes_reserve(now: datetime, todo: int) -> int:
+def minutes_per_question(measured: Sequence[float]) -> float:
+    """Billed minutes a tournament question takes: the measured average plus the setup, or the fixed 8 until measured."""
+    if len(measured) < MINUTES_MIN_SAMPLES:
+        return MINUTES_PER_QUESTION
+    return max(MINUTES_FLOOR, round(statistics.fmean(measured) + MINUTES_SETUP, 1))
+
+
+def minutes_reserve(now: datetime, todo: int, per_question: float = MINUTES_PER_QUESTION) -> int:
     """Actions minutes kept for the tournament questions expected this month: MiniBench forecasts only beyond them."""
-    return math.ceil(MINUTES_PER_QUESTION * expected_in_month(now, todo))
+    return math.ceil(per_question * expected_in_month(now, todo))

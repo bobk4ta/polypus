@@ -730,11 +730,10 @@ class WorkflowTest(unittest.TestCase):
                 workflow = yaml.safe_load(self.text(name))
                 for job in workflow["jobs"].values():
                     self.assertEqual(job["runs-on"], "ubuntu-24.04")
-                    uses = [step["uses"] for step in job["steps"] if "uses" in step]
-                    for action in uses:
-                        if action.startswith(("actions/checkout@", "actions/setup-python@",
-                                              "actions/upload-artifact@")):
-                            self.assertEqual(action.split("@")[1], "v7", action)
+                    # Step 34: pinned to commits, the release in the comment after them (test_step34 checks all).
+                    for action, release in re.findall(r"uses: (\S+)@[0-9a-f]{40} # (v\d+)", self.text(name)):
+                        if action in ("actions/checkout", "actions/setup-python", "actions/upload-artifact"):
+                            self.assertEqual(release, "v7", action)
 
 
 if __name__ == "__main__":

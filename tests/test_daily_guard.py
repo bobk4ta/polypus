@@ -208,7 +208,7 @@ class WorkflowTest(unittest.TestCase):
         bot = next(i for i, step in enumerate(steps) if "main.py" in step.get("run", ""))
         self.assertEqual(len(steps) - bot, 3)
         for step in steps[bot + 1:]:
-            self.assertEqual(step["uses"], "actions/cache/save@v6")
+            self.assertTrue(step["uses"].startswith("actions/cache/save@"))
             self.assertTrue(step["if"].startswith("always() && steps.guard.outputs.skip != 'true'"))
         self.assertEqual(steps[bot + 1]["if"], "always() && steps.guard.outputs.skip != 'true'")
 

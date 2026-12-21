@@ -18,7 +18,7 @@ output, not advice of any kind.
 | Metaculus Cup | Once a day, at most 3 questions per run: questions it has not forecast yet (soonest close first), then weekly updates of its oldest forecasts (only forecasts at least 7 days old, oldest first). Bots are not prize-eligible in the Cup. |
 | MiniBench | The bot-only tournament of two-week rounds, through its own path with stricter rules (below). |
 | bot-testing-area | Unscored smoke tests. |
-| FutureEval seasonal tournament | **Locked.** The bot refuses it (see "Tournament lock"). |
+| FutureEval seasonal tournament | **Locked.** Its path exists but is off (see "Tournament lock"). |
 
 ## How it works
 
@@ -85,6 +85,10 @@ anything else, including any FutureEval seasonal tournament, is refused (fail cl
 `ALLOW_SCORED_TOURNAMENTS=1` exists for the tournament mode only; no workflow sets it.
 `--post-id`, `--research-only` and `--no-post` stay limited to the two allowed projects.
 
+The MiniBench workflow can also take a seasonal tournament's questions, one forecast each under the MiniBench
+rules below, but only while the variable `TOURNAMENT_ENABLED` is `true` and the project in `TOURNAMENT_PROJECT`
+checks out as that season's tournament (`tournament.py`). It is not set.
+
 ### The MiniBench path
 
 MiniBench is reached only through `--mode minibench` (`minibench.py`, `minibench_check.py`), which
@@ -102,7 +106,9 @@ follows the FutureEval rules for bots (no human in the loop):
   normal output is discarded. Nobody needs to read a question or a forecast to run it.
 - The Metaculus Cup run comes first: MiniBench does not start while a Cup run is queued or running,
   nor in a short window around the Cup's daily start, and it uses only a share of each free quota
-  that is left over after the Cup's caps. A guard keeps the month's GitHub Actions minutes under a limit.
+  that is left over after the Cup's caps. The Cup runs in a private repository; its run states are read
+  with a token that can do nothing else, and if they cannot be read nothing is forecast. In a private
+  repository a guard also keeps the month's GitHub Actions minutes under a limit.
 - A cheap check (standard library only, before any setup) decides whether a run is needed at all.
 
 ## Running it
@@ -143,10 +149,23 @@ uv run python main.py --post-id <id> --research-only      # research only
 
 ### GitHub Actions
 
-The workflows in `.github/workflows/` are started by `workflow_dispatch` (an external scheduler calls
-GitHub's API), not by GitHub's `schedule`. They expect the secrets above. Repository variables:
-`MINIBENCH_ENABLED` (`true` turns the MiniBench workflow on) and `REVIEW_BOT_ENABLED` (the weekly
-read-only review). **Actions are turned off in this public repository**; the bot itself runs elsewhere.
+**Only one workflow runs in this repository: "Forecast on MiniBench"** (`run_bot_on_minibench.yaml`: MiniBench,
+and the seasonal tournament if it is ever turned on). The Cup, test, review and old tournament workflows are here as
+code only: they are disabled, and their jobs are skipped anywhere but in the owner's private repository, where the
+Cup runs.
+
+- **Its logs hold no content.** They are public, and show only counts, post ids, times, provider names and error
+  types; never a question's title or text, a forecast or its reasoning. The bot's own output is discarded.
+- **Started only by `workflow_dispatch`** (an external scheduler calls GitHub's API): no `schedule`, `pull_request`
+  or `pull_request_target`. Workflows of outside contributors' pull requests need approval.
+- Every action is pinned to a full commit, only GitHub's own actions and `astral-sh/setup-uv` are allowed, and the
+  run's token can only read.
+- The job runs only in the repository named by the variable `BOT_WORKFLOW_HOME`, so no question is ever
+  forecast from two repositories.
+
+It expects the secrets above and `CUP_GUARD_TOKEN` (a fine-grained token with Actions: read on the Cup's repository
+only). Repository variables: `BOT_WORKFLOW_HOME`, `CUP_REPO`, `MINIBENCH_ENABLED` (`true` turns MiniBench on),
+`TOURNAMENT_ENABLED` and `TOURNAMENT_PROJECT` (unset: the seasonal tournament is off).
 
 ## License
 

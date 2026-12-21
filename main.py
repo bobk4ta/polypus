@@ -3592,12 +3592,10 @@ def minibench_draft_model_left(bot: polypus) -> bool:
 
 
 def _cup_run_active() -> bool | None:
-    """None when GitHub can't be asked (no token: local runs and tests)."""
-    token, repo = os.getenv("GITHUB_TOKEN", ""), os.getenv("GITHUB_REPOSITORY", "")
-    if not token or not repo:
-        return None
+    """None when GitHub can't be asked (no token: local runs and tests). Step 34: the Cup's repository, see minibench.cup_github."""
     try:
-        return minibench.cup_run_active(minibench.GitHub(token, repo).cup_runs())
+        github = minibench.cup_github(os.environ)
+        return None if github is None else minibench.cup_run_active(github.cup_runs())
     except minibench.HttpFailure:
         return True  # can't tell: take no new question
 
@@ -3645,6 +3643,7 @@ async def run_minibench(
     minibench_on: bool = True,
     minibench_budget_minutes: float | None = None,
     asknews: "asknews_budget.Account | None" = None,
+    question_minutes: minibench.QuestionMinutes | None = None,
 ) -> minibench.RunStats:
     """
     The MiniBench path. Questions of `target` that are open and not yet forecast by this
@@ -3864,6 +3863,8 @@ async def run_minibench(
         guards.providers.ledger.add_forecast(pick.post_id, now())
         if asknews is not None:
             asknews.ledger.add_post(pick.post_id, now())
+        if question_minutes is not None and pick.source == "tournament":
+            question_minutes.add((clock() - q_started) / 60)  # step 34: for the check's minutes reserve
         drafts = bot.draft_counts.get(question.page_url, 0)
         by_provider = bot.draft_providers.get(question.page_url, {})
         failed_by_provider = bot.draft_failures.get(question.page_url, {})
@@ -4200,6 +4201,7 @@ if __name__ == "__main__":
                     minibench_on=tournament.minibench_enabled(os.environ),
                     minibench_budget_minutes=float(mb_budget_text) if mb_budget_text.strip() else None,
                     asknews=asknews_account,
+                    question_minutes=minibench.QuestionMinutes(os.getenv("MINIBENCH_MINUTES_FILE") or None),
                 )
             )
             crashed = None

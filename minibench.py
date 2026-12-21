@@ -46,6 +46,8 @@ SOURCES = ("minibench", "tournament")
 CUP_BLOCK_START = dtime(8, 50)
 CUP_BLOCK_END = dtime(9, 40)
 CUP_WORKFLOW = "run_bot_on_metaculus_cup.yaml"
+# Step 34: the repository the Cup (and the test and review workflows) runs in, and nowhere else.
+CUP_HOME = "owner/private-repository"
 FINISHED_RUN_STATUSES = ("completed",)
 
 
@@ -63,6 +65,7 @@ def cup_run_active(runs: Iterable[Mapping[str, Any]]) -> bool:
 
 # Private repo on GitHub Free: 2,000 minutes a month, each job billed in whole minutes, no
 # payment method (running out would stop the Cup too). The owner's ceiling is 1,600.
+# Step 34: a public repository's standard runners are free, so the check skips this guard there.
 MONTH_MINUTES_LIMIT = 1600
 # Per day still to come in the month (today included): the Cup's daily run (6.6 min on
 # average since 2026-11-17, 14 at most; November: 61 runs, about 205 billed minutes) plus the
@@ -786,6 +789,10 @@ class GitHub:
                          "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "polypus-minibench-check"}
         self._get = get
 
+    def is_public(self) -> bool:
+        """Only an explicit `private: false` counts as public (step 34: no minutes guard there)."""
+        return self._get(f"https://api.github.com/repos/{self.repo}", self._headers).get("private") is False
+
     def cup_runs(self) -> list[Mapping[str, Any]]:
         url = f"https://api.github.com/repos/{self.repo}/actions/workflows/{CUP_WORKFLOW}/runs?per_page=10"
         return list(self._get(url, self._headers).get("workflow_runs") or [])
@@ -801,6 +808,27 @@ class GitHub:
             if len(batch) < 100:
                 break
         return runs
+
+
+_REPO_NAME = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+
+
+def cup_github(env: Mapping[str, str], get: Callable[[str, Mapping[str, str]], Any] = http_json) -> GitHub | None:
+    """
+    Step 34: the client the Cup guard reads the Cup's runs with. In the Cup's own repository: the run's
+    GITHUB_TOKEN, as before. In any other: CUP_REPO with CUP_GUARD_TOKEN; without both (or with CUP_REPO naming
+    the repository itself, whose Cup workflow never runs) an HttpFailure, so nothing is forecast.
+    None outside GitHub Actions (no repository or no token of its own: local runs and tests).
+    """
+    token, repo = env.get("GITHUB_TOKEN") or "", env.get("GITHUB_REPOSITORY") or ""
+    if not repo:
+        return None
+    if repo.lower() == CUP_HOME.lower():
+        return GitHub(token, repo, get) if token else None
+    cup_repo, cup_token = (env.get("CUP_REPO") or "").strip(), (env.get("CUP_GUARD_TOKEN") or "").strip()
+    if not cup_token or not _REPO_NAME.fullmatch(cup_repo) or cup_repo.lower() == repo.lower():
+        raise HttpFailure("not-configured")
+    return GitHub(cup_token, cup_repo, get)
 
 
 # ---------------------------------------------------------------- small state files (Actions cache)
@@ -874,6 +902,25 @@ class SearchLedger:
         self.exa_months = {k: v for k, v in self.exa_months.items() if k >= old_month}
         if self.path:
             _atomic_write(self.path, {"exa": self.exa, "tavily": self.tavily, "exa_month": self.exa_months})
+
+
+class QuestionMinutes:
+    """Step 34: the minutes of the last tournament questions (numbers only), for tournament.minutes_per_question."""
+
+    KEEP = 40
+
+    def __init__(self, path: str | None) -> None:
+        self.path = path
+        found = _load(path).get("minutes")
+        self.minutes: list[float] = [
+            float(m) for m in (found if isinstance(found, list) else [])
+            if isinstance(m, (int, float)) and not isinstance(m, bool) and 0 <= m < 1_000
+        ][-self.KEEP:]
+
+    def add(self, minutes: float) -> None:
+        self.minutes = [*self.minutes, round(minutes, 2)][-self.KEEP:]
+        if self.path:
+            _atomic_write(self.path, {"minutes": self.minutes})
 
 
 class PendingComments:

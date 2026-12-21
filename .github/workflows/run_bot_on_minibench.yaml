@@ -9,6 +9,9 @@ name: Forecast on MiniBench
 # Step 33: the same check also looks at the FutureEval seasonal tournament, only while the repository
 # variable TOURNAMENT_ENABLED is "true", on the project in TOURNAMENT_PROJECT once it checks out as a
 # seasonal bot tournament (tournament.py); same file and dispatch URL, so the cron-job.org jobs stay.
+# Step 34: the job runs only in the repository named by the variable BOT_WORKFLOW_HOME (set to the same value
+# in every repository that has this file; unset: nowhere), so two repositories never forecast the same question.
+# This file's log is public there: workflow_dispatch only (never pull_request, pull_request_target or schedule).
 on:
   workflow_dispatch:
     inputs:
@@ -38,15 +41,25 @@ jobs:
   minibench_job:
     # Off unless the repository variable MINIBENCH_ENABLED or TOURNAMENT_ENABLED is "true": a skipped job
     # uses no runner and no Actions minutes. The live checks and a check-only run go regardless.
-    if: vars.MINIBENCH_ENABLED == 'true' || vars.TOURNAMENT_ENABLED == 'true' || inputs.target == 'bot-testing-area' || inputs.target == 'tournament-test' || inputs.check_only
+    # Step 34: and never outside BOT_WORKFLOW_HOME, whatever the inputs.
+    if: vars.BOT_WORKFLOW_HOME == github.repository && (vars.MINIBENCH_ENABLED == 'true' || vars.TOURNAMENT_ENABLED == 'true' || inputs.target == 'bot-testing-area' || inputs.target == 'tournament-test' || inputs.check_only)
     runs-on: ubuntu-24.04 # pinned for the season, as the other workflows
     timeout-minutes: 55 # a run takes no new question after 45 minutes (minibench.MAX_RUN_MINUTES)
     permissions:
-      actions: read # the Cup's runs and this month's minutes
+      actions: read # in the Cup's own repository: the Cup's runs and this month's minutes
       contents: read # checkout
     steps:
       - name: Check out repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # Step 34: the last tournament questions' minutes (numbers only), for the minutes kept for the tournament in a
+      # private repository. Its own cache; without it the check uses tournament.MINUTES_PER_QUESTION.
+      - name: Restore question minutes
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        continue-on-error: true
+        with:
+          path: .minibench_minutes.json
+          key: minibench-minutes-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: minibench-minutes-
       # The runner's own python3, standard library only: no uv, no dependencies, no LLM key.
       # Prints counts, post ids, timings and reasons only.
       - name: Cheap check
@@ -54,18 +67,23 @@ jobs:
         run: python3 minibench_check.py
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Step 34: outside the Cup's repository the Cup's runs are read from CUP_REPO with CUP_GUARD_TOKEN (a
+          # fine-grained token, Actions: read there and nothing else); without both nothing is forecast.
+          CUP_REPO: ${{ vars.CUP_REPO }}
+          CUP_GUARD_TOKEN: ${{ secrets.CUP_GUARD_TOKEN }}
+          MINIBENCH_MINUTES_FILE: ".minibench_minutes.json"
           METACULUS_TOKEN: ${{ secrets.METACULUS_TOKEN }}
           TARGET: ${{ inputs.target || 'minibench' }}
           MINIBENCH_ENABLED: ${{ vars.MINIBENCH_ENABLED }}
           TOURNAMENT_ENABLED: ${{ vars.TOURNAMENT_ENABLED }}
           TOURNAMENT_PROJECT: ${{ vars.TOURNAMENT_PROJECT }}
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         if: steps.check.outputs.run == 'true' && !inputs.check_only
         with:
           python-version: "3.11"
       - name: Install uv
         if: steps.check.outputs.run == 'true' && !inputs.check_only
-        uses: astral-sh/setup-uv@v10.3.0
+        uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
         with:
           version: "0.13.1"
       - name: Install dependencies
@@ -76,7 +94,7 @@ jobs:
       # per-day shares are also counted from the bot's forecasts on Metaculus.
       - name: Restore MiniBench state
         if: steps.check.outputs.run == 'true' && !inputs.check_only
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         continue-on-error: true
         with:
           path: |
@@ -88,7 +106,7 @@ jobs:
       # Step 33: the AskNews ledger (asknews_budget.py), its own cache so MiniBench's state above is untouched.
       - name: Restore AskNews ledger
         if: steps.check.outputs.run == 'true' && !inputs.check_only
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         continue-on-error: true
         with:
           path: .asknews_usage.json
@@ -109,6 +127,9 @@ jobs:
           TOURNAMENT_ENABLED: ${{ vars.TOURNAMENT_ENABLED }}
           TOURNAMENT_PROJECT: ${{ vars.TOURNAMENT_PROJECT }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CUP_REPO: ${{ vars.CUP_REPO }}
+          CUP_GUARD_TOKEN: ${{ secrets.CUP_GUARD_TOKEN }}
+          MINIBENCH_MINUTES_FILE: ".minibench_minutes.json"
           METACULUS_TOKEN: ${{ secrets.METACULUS_TOKEN }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
           TAVILY_API_KEY: ${{ secrets.TAVILY_API_KEY }}
@@ -145,7 +166,7 @@ jobs:
           MINIBENCH_SEARCH_LEDGER: ".minibench_searches.json"
       - name: Save MiniBench state
         if: always() && steps.check.outputs.run == 'true' && !inputs.check_only
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         continue-on-error: true
         with:
           path: |
@@ -155,8 +176,15 @@ jobs:
           key: minibench-state-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Save AskNews ledger
         if: always() && steps.check.outputs.run == 'true' && !inputs.check_only && hashFiles('.asknews_usage.json') != ''
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         continue-on-error: true
         with:
           path: .asknews_usage.json
           key: asknews-workflow-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Save question minutes
+        if: always() && steps.check.outputs.run == 'true' && !inputs.check_only && hashFiles('.minibench_minutes.json') != ''
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        continue-on-error: true
+        with:
+          path: .minibench_minutes.json
+          key: minibench-minutes-${{ github.run_id }}-${{ github.run_attempt }}

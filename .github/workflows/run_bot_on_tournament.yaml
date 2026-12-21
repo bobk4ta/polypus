@@ -14,19 +14,24 @@ concurrency:
   cancel-in-progress: false
 
 
+permissions:
+  contents: read # checkout; nothing else
+
 # Daily job to run the simple forecast bot
 jobs:
   forecast_job:
+    # Step 34: runs only in the owner's private repository; anywhere else, this one included, the job is skipped, even if the workflow is enabled there.
+    if: github.repository == 'owner/private-repository'
     runs-on: ubuntu-24.04 # pinned for the season (ubuntu-latest is moving to 26.04)
     steps: # sets up the steps that will be run in order
       # setup repository with all necessary dependencies - keep as is
       - name: Check out repository
-        uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.11"
       - name: Install uv
-        uses: astral-sh/setup-uv@v10.3.0
+        uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
         with:
           version: "0.13.1"
       - name: Install dependencies
@@ -34,7 +39,7 @@ jobs:
       # Per-day provider counts shared by the runs of one day (providers.py). A cache
       # problem never fails the run: without the file the per-run caps still hold.
       - name: Restore provider usage ledger
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         continue-on-error: true
         with:
           path: .provider_usage.json
@@ -81,7 +86,7 @@ jobs:
           PROVIDER_LEDGER_FILE: ".provider_usage.json"
       - name: Save provider usage ledger
         if: always()
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         continue-on-error: true
         with:
           path: .provider_usage.json
