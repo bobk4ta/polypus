@@ -599,6 +599,7 @@ class ProviderRegistry:
             reserved = tokens + spec.max_output_tokens if quota.name in self.day_token_caps else 0
             if reserved:
                 self._add_tokens(quota, reserved)
+            started = self._clock()
             try:
                 if provider.litellm:
                     response = await litellm_call(llm, prompt)
@@ -608,12 +609,14 @@ class ProviderRegistry:
                     if reserved and isinstance(used, int) and used > 0:
                         self._add_tokens(quota, used - reserved)
             except Exception as e:
+                logger.info(f"{llm.model}: failed after {self._clock() - started:.1f} s ({self._describe(e)})")
                 wait = self._after_failure(spec, quota, e, attempt)
                 if wait is None:
                     raise
                 logger.warning(f"{llm.model}: {self._describe(e)}; one retry in {wait:.0f} s")
                 await self._sleep(wait)
                 continue
+            logger.info(f"{llm.model}: answered in {self._clock() - started:.1f} s")
             return response
         raise AssertionError("unreachable")
 
