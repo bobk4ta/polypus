@@ -352,7 +352,7 @@ class CritiqueTest(CritiqueTestCase):
                      "How to use public forecasts and figures in the research"):
             self.assertIn(part, prompt)
         self.assertNotIn("Draft 7", prompt)
-        for name in ("nemotron", "dots", "gpt-5", "gemini", "qwen", "*Model*"):  # no model names
+        for name in ("nemotron", "glm", "gpt-5", "gemini", "qwen", "*Model*"):  # no model names
             self.assertNotIn(name, prompt)
 
     def test_revision_request(self) -> None:
