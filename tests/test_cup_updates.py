@@ -151,7 +151,7 @@ class SelectionRuleTest(unittest.TestCase):
 
     def test_closing_within_24_hours_only_if_the_calls_left_cover_it(self) -> None:
         worst, posts = main.LLM_CALLS_PER_QUESTION_WORST_CASE, main.METACULUS_REQUESTS_PER_QUESTION
-        self.assertEqual(worst, 19)  # 4 utility + 6 drafts twice + critique + 2 revisions
+        self.assertEqual(worst, 17)  # 4 utility + 5 drafts twice + critique + 2 revisions
         questions = [
             binary(1, age=timedelta(days=20), close_in=timedelta(hours=10)),  # oldest, closes soon
             binary(2, age=timedelta(days=15)),

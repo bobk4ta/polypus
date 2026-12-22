@@ -634,21 +634,21 @@ class OpenRouterFreeListTest(unittest.TestCase):
         return {"data": [{"id": model, "pricing": pricing} for model, pricing in prices.items()]}
 
     def test_models_no_longer_free_are_found(self) -> None:
-        a, b, c = providers.OPENROUTER_FREE_MODELS
+        a, b = providers.OPENROUTER_FREE_MODELS
         free = {"prompt": "0", "completion": "0", "request": "0"}
-        self.assertEqual(providers.openrouter_models_not_free(self.listing(**{a: free, b: free, c: free})), {})
+        self.assertEqual(providers.openrouter_models_not_free(self.listing(**{a: free, b: free})), {})
         problems = providers.openrouter_models_not_free(
-            self.listing(**{a: free, b: {"prompt": "0.0000002", "completion": "0"}})
+            self.listing(**{a: {"prompt": "0.0000002", "completion": "0"}})
         )
-        self.assertEqual(problems, {b: "no longer priced at 0", c: "no longer listed"})
+        self.assertEqual(problems, {a: "no longer priced at 0", b: "no longer listed"})
         for unreadable in (None, {}, {"data": "x"}, []):
             self.assertEqual(providers.openrouter_models_not_free(unreadable), {})
 
     def test_main_turns_them_off_before_any_call(self) -> None:
-        a, b, c = providers.OPENROUTER_FREE_MODELS
+        a, b = providers.OPENROUTER_FREE_MODELS
         free = {"prompt": "0", "completion": "0"}
         registry = ProviderRegistry(env=ENV)
-        response = mock.Mock(status_code=200, json=lambda: self.listing(**{a: free, c: free}))
+        response = mock.Mock(status_code=200, json=lambda: self.listing(**{a: free}))
         with mock.patch("httpx.get", return_value=response) as get:
             main.drop_openrouter_models_no_longer_free(registry)
         self.assertEqual(get.call_args.args[0], "https://openrouter.ai/api/v1/models")

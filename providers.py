@@ -154,7 +154,6 @@ QUOTAS: dict[str, Quota] = {
 OPENROUTER_FREE_MODELS = (
     "nvidia/nemotron-3-ultra-550b-a55b:free",
     "nvidia/nemotron-3.5-super-vl:free",
-    "z-ai/glm-5.3:free",
 )
 GEMINI_FLASH = "gemini/gemini-3.6-flash"
 GEMINI_LITE = "gemini/gemini-3.5-flash-lite"

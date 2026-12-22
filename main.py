@@ -114,12 +114,11 @@ PIPELINE_VERSION = "v5.1"
 # on agentic harnesses"). On 2026-10-29 Dots3-Note (AtlasCloud) replaced
 # google/gemma-4-31b-it:free, whose shared Google AI Studio pool answered 429
 # "rate-limited upstream" to every forecast call on 2026-10-28 and -29.
-# On 2026-12-22 Z.ai GLM 5.3 replaced Dots3-Note, which OpenRouter no longer
-# lists (step 35).
+# On 2026-12-22 (step 35) Dots3-Note, no longer listed, was removed. GLM 5.3 was
+# tried in its place and removed the same day (HTTP 429; unclear host terms).
 ENSEMBLE_MODELS = [
     "nvidia/nemotron-3-ultra-550b-a55b:free",
     "nvidia/nemotron-3.5-super-vl:free",
-    "z-ai/glm-5.3:free",
 ]
 # v5.0: drafts from the other providers (exact ids and limits in providers.py),
 # added to the ensemble by the entry point when their keys are set: Azure
@@ -187,7 +186,6 @@ METACULUS_REQUESTS_PER_QUESTION = 2
 FREE_OPENROUTER_MODELS = [
     "nvidia/nemotron-3-ultra-550b-a55b:free",
     "nvidia/nemotron-3.5-super-vl:free",
-    "z-ai/glm-5.3:free",
 ]
 
 
@@ -208,11 +206,6 @@ def registry_name(model: str) -> str:
     return model if model in providers.MODELS else f"openrouter/{model}"
 
 
-# Reasoning settings per OpenRouter model. GLM 5.3 reasons at "max" by default,
-# which risks the 180 s timeout on a full research brief.
-OPENROUTER_REASONING = {"z-ai/glm-5.3:free": {"effort": "high"}}
-
-
 def ensemble_llm(model: str) -> GeneralLlm:
     # No fallbacks: a model that fails is left out of the median rather than
     # silently replaced by another ensemble member. The provider registry
@@ -224,7 +217,7 @@ def ensemble_llm(model: str) -> GeneralLlm:
         temperature=0.3,
         timeout=180,
         allowed_tries=1,
-        extra_body={"reasoning": OPENROUTER_REASONING.get(model, {"enabled": True})},
+        extra_body={"reasoning": {"enabled": True}},
     )
 
 

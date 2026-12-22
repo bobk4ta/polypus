@@ -590,7 +590,7 @@ class DraftTest(unittest.TestCase):
 
     def test_entry_point_models(self) -> None:
         self.assertEqual(main.EXTRA_DRAFT_MODELS, [AZURE_GPT5_MINI, GEMINI_FLASH, GROQ_QWEN])  # Gemma removed in step 16
-        self.assertEqual(len(ALL_MODELS), 6)
+        self.assertEqual(len(ALL_MODELS), 5)
         # At least 4 draft models from 3 providers.
         self.assertGreaterEqual(len({providers.provider_of(main.registry_name(m)) for m in ALL_MODELS}), 3)
         for model in main.EXTRA_DRAFT_MODELS:
@@ -606,35 +606,35 @@ class DraftTest(unittest.TestCase):
         self.assertIn('"summarizer": utility_llm(temperature=0.3)', source)
         self.assertIn('"parser": utility_llm(temperature=0.0)', source)
 
-    def test_median_of_six_and_comment(self) -> None:
-        values = dict(zip(ALL_MODELS, (0.10, 0.20, 0.30, 0.40, 0.50, 0.60)))
+    def test_median_of_five_and_comment(self) -> None:
+        values = dict(zip(ALL_MODELS, (0.10, 0.20, 0.30, 0.40, 0.50)))
         report = self.run_bot(values)
         self.assertIsInstance(report, BinaryReport)
-        self.assertAlmostEqual(report.prediction, 0.35)
+        self.assertAlmostEqual(report.prediction, 0.3)
         comment = report.explanation
         self.assertTrue(comment.startswith("# SUMMARY\nBot version: v5.2 (multi-provider ensemble + critic, weekly updates, news: Tavily + Exa + market APIs)\n"))
-        self.assertIn("median of 6 of 6 models", comment)
+        self.assertIn("median of 5 of 5 models", comment)
         self.assertNotIn("*Critic*", comment)  # no critic configured in this bot: the plain median
-        for label in ("azure/gpt-5-mini: 40.0%", "gemini/gemini-3.6-flash: 50.0%", "groq/qwen/qwen3.8-27b: 60.0%",
+        for label in ("azure/gpt-5-mini: 30.0%", "gemini/gemini-3.6-flash: 40.0%", "groq/qwen/qwen3.8-27b: 50.0%",
                       "nvidia/nemotron-3-ultra-550b-a55b: 10.0%"):
             self.assertIn(f"- {label}", comment)
         self.assertIn("*Model*: azure/gpt-5-mini", comment)
 
     def test_failed_models_are_left_out(self) -> None:
-        values: dict = dict(zip(ALL_MODELS, (0.10, 0.20, 0.30, 0.40, 0.50, 0.60)))
+        values: dict = dict(zip(ALL_MODELS, (0.10, 0.20, 0.30, 0.40, 0.50)))
         values[GEMINI_FLASH] = providers.ProviderHttpError("gemini", 500, "HTTP 500 (server error)")
         values[ALL_MODELS[0]] = AssertionError("Answer is not a string")
         report = self.run_bot(values)
-        self.assertAlmostEqual(report.prediction, 0.35)  # median of 0.2 0.3 0.4 0.6
-        self.assertIn("median of 4 of 6 models", report.explanation)
+        self.assertAlmostEqual(report.prediction, 0.3)  # median of 0.2 0.3 0.5
+        self.assertIn("median of 3 of 5 models", report.explanation)
         self.assertIn("- gemini/gemini-3.6-flash: failed (ProviderHttpError)", report.explanation)
 
     def test_minimum_three_drafts_from_two_providers(self) -> None:
         down = TimeoutError("slow")
-        or1, or2, or3 = main.ENSEMBLE_MODELS
+        or1, or2 = main.ENSEMBLE_MODELS
         cases = [
             ({or1: 0.2, or2: 0.3, AZURE_GPT5_MINI: 0.4}, None),                       # 3 drafts, 2 providers
-            ({or1: 0.2, or2: 0.3, or3: 0.4}, "got 3 from 1"),                         # one provider only
+            ({or1: 0.2, or2: 0.3}, "got 2 from 1"),                                   # one provider only
             ({or1: 0.2, AZURE_GPT5_MINI: 0.4}, "got 2 from 2"),                       # too few
             ({GEMINI_FLASH: 0.2, AZURE_GPT5_MINI: 0.3, GROQ_QWEN: 0.4}, None),        # no OpenRouter draft at all
             ({GEMINI_FLASH: 0.2, GROQ_QWEN: 0.3}, "got 2 from 2"),
@@ -648,12 +648,12 @@ class DraftTest(unittest.TestCase):
                     self.assertIn(expected, shortfall)
         report = self.run_bot({m: (0.3 if m in main.ENSEMBLE_MODELS else down) for m in ALL_MODELS})
         self.assertIsInstance(report, BaseException)
-        self.assertIn("minimum 3 drafts from 2 providers; got 3 from 1", str(report))
+        self.assertIn("minimum 3 drafts from 2 providers; got 2 from 1", str(report))
         outcome = main.classify_run([report], self.guards)
         self.assertEqual((outcome.posted, len(outcome.skipped)), ([], 1))  # skipped: retried on the next run
 
     def test_v43_rule_when_every_other_provider_is_out(self) -> None:
-        or1, or2, _ = main.ENSEMBLE_MODELS
+        or1, or2 = main.ENSEMBLE_MODELS
         # No key for any other provider.
         patch = make_guards(env={})
         bot = make_bot(patch)
@@ -669,7 +669,7 @@ class DraftTest(unittest.TestCase):
         failed = ProviderUnavailable("off")
         report = self.run_bot({m: (0.3 if m in (or1, or2) else failed) for m in ALL_MODELS})
         self.assertIsInstance(report, BinaryReport)
-        self.assertIn("median of 2 of 6 models", report.explanation)
+        self.assertIn("median of 2 of 5 models", report.explanation)
 
     def test_groq_gets_the_compact_brief(self) -> None:
         record = main.ResearchRecord(provider="Tavily + Exa", digests="Tavily, Exa (gemini-3.5-flash-lite)")
@@ -748,9 +748,9 @@ class RunOutcomeTest(unittest.TestCase):
         """What goes first as providers drop out; nothing here fails the run."""
         bot = make_bot(self.guards)
         registry = self.guards.providers
-        or1, or2, or3 = main.ENSEMBLE_MODELS
+        or1, or2 = main.ENSEMBLE_MODELS
         all_drafts = list(ALL_MODELS)
-        # 1. The Gemini 3.6 Flash draft goes first (20 requests a day): the other five still post.
+        # 1. The Gemini 3.6 Flash draft goes first (20 requests a day): the other four still post.
         registry.calls["gemini-3.6-flash"] = registry.per_run["gemini-3.6-flash"]
         self.assertIsNotNone(registry.unavailable_reason(GEMINI_FLASH))
         self.assertIsNone(bot._draft_shortfall([m for m in all_drafts if m != GEMINI_FLASH]))
@@ -769,7 +769,7 @@ class RunOutcomeTest(unittest.TestCase):
         # 4. Groq and Azure out as well: exactly v4.3 (OpenRouter models, at least two of them).
         registry.off["groq"] = "HTTP 401 (key rejected)"
         registry.off["azure"] = "HTTP 403 (forbidden)"
-        self.assertIsNone(bot._draft_shortfall([or1, or3]))
+        self.assertIsNone(bot._draft_shortfall([or1, or2]))
         self.assertIsNotNone(bot._draft_shortfall([or1]))
         self.assertEqual(main.classify_run([], self.guards).exit_code, 0)
         # Exa out: Tavily alone (ResearchOrderTest.test_exa_off_means_tavily_alone);

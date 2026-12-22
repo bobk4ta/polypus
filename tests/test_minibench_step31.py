@@ -103,7 +103,7 @@ class ReplacementTest(unittest.TestCase):
         self.assertEqual(len(succeeded), 1)  # Azure
         self.assertEqual(sorted(set(asked)), ["azure", "gemini", "groq", "openrouter"])
         self.assertEqual(len(models), len(set(models)))  # no model asked twice
-        self.assertEqual(len(models), 6)  # three OpenRouter models, Azure, Gemini, Groq
+        self.assertEqual(len(models), 5)  # two OpenRouter models, Azure, Gemini, Groq
 
     def test_a_provider_out_of_share_is_not_asked(self) -> None:
         with mock.patch.dict(minibench.SHARES, {GF: 0, OR: 0}):

@@ -128,11 +128,11 @@ class EnsembleRuleTest(unittest.TestCase):
             reports = asyncio.run(bot.forecast_questions([binary_question()], return_exceptions=True))
         return reports[0], publish
 
-    def test_three_models_median_and_comment(self) -> None:
-        first, second, third = main.ENSEMBLE_MODELS
-        report, publish = self.run_bot({first: 0.2, second: 0.35, third: 0.6})
+    def test_both_models_median_and_comment(self) -> None:
+        first, second = main.ENSEMBLE_MODELS
+        report, publish = self.run_bot({first: 0.2, second: 0.6})
         self.assertIsInstance(report, BinaryReport)
-        self.assertAlmostEqual(report.prediction, 0.35)
+        self.assertAlmostEqual(report.prediction, 0.4)
         publish.assert_awaited_once()
         comment = report.explanation
         self.assertTrue(comment.startswith(f"# SUMMARY\nBot version: {main.BOT_VERSION}\n"))
@@ -141,29 +141,19 @@ class EnsembleRuleTest(unittest.TestCase):
         self.assertIn("Posted median", report.summary)
         report.research
         report.first_rationale
-        self.assertIn("median of 3 of 3 models", comment)
-        for model, readable in [(first, "20.0%"), (second, "35.0%"), (third, "60.0%")]:
+        self.assertIn("median of 2 of 2 models", comment)
+        for model, readable in [(first, "20.0%"), (second, "60.0%")]:
             self.assertIn(f"- {main.model_label(model)}: {readable}", comment)
-        self.assertIn("**Posted median**: 35.0%", comment)
-        self.assertIn(f"*Model*: {main.model_label(third)}", comment)
-
-    def test_one_model_fails_uses_the_other_two(self) -> None:
-        first, second, third = main.ENSEMBLE_MODELS
-        report, publish = self.run_bot({first: 0.2, second: TimeoutError("slow"), third: 0.4})
-        self.assertIsInstance(report, BinaryReport)
-        self.assertAlmostEqual(report.prediction, 0.3)
-        publish.assert_awaited_once()
-        self.assertIn("median of 2 of 3 models", report.explanation)
-        self.assertIn(f"- {main.model_label(second)}: failed (TimeoutError)", report.explanation)
+        self.assertIn("**Posted median**: 40.0%", comment)
+        self.assertIn(f"*Model*: {main.model_label(second)}", comment)
 
     def test_fewer_than_two_models_skips_question(self) -> None:
-        first, second, third = main.ENSEMBLE_MODELS
-        report, publish = self.run_bot(
-            {first: 0.2, second: TimeoutError("slow"), third: ValueError("unparseable")}
-        )
-        self.assertIsInstance(report, BaseException)
-        self.assertIn("EnsembleTooSmall", repr(report) + str(report))
-        publish.assert_not_awaited()
+        first, second = main.ENSEMBLE_MODELS
+        for failure in (TimeoutError("slow"), ValueError("unparseable")):
+            report, publish = self.run_bot({first: 0.2, second: failure})
+            self.assertIsInstance(report, BaseException)
+            self.assertIn("EnsembleTooSmall", repr(report) + str(report))
+            publish.assert_not_awaited()
 
     def test_run_guard_abort_is_not_a_model_failure(self) -> None:
         with self.assertRaises(LlmCallBudgetExceeded):
@@ -175,7 +165,7 @@ class EnsembleRuleTest(unittest.TestCase):
 
 class ModelChoiceTest(unittest.TestCase):
     def test_ensemble_is_free_and_without_fallbacks(self) -> None:
-        self.assertEqual(len(main.ENSEMBLE_MODELS), 3)
+        self.assertEqual(len(main.ENSEMBLE_MODELS), 2)
         for model in main.ENSEMBLE_MODELS + main.FREE_OPENROUTER_MODELS:
             self.assertTrue(model.endswith(":free"), model)
         for model in main.ENSEMBLE_MODELS:
@@ -248,7 +238,7 @@ class BudgetTest(unittest.TestCase):
         self.assertEqual(questions, 3)
         # The total across providers: room for every draft retried once, or every parse by the LLM.
         per_question = self.UTILITY_CALLS_PER_QUESTION + self.DRAFTS_PER_QUESTION + self.CRITIQUE_CALLS_PER_QUESTION
-        self.assertEqual(per_question, 13)
+        self.assertEqual(per_question, 12)
         self.assertEqual(env["MAX_LLM_CALLS_PER_RUN"], 60)
         self.assertGreaterEqual(env["MAX_LLM_CALLS_PER_RUN"], questions * (per_question + self.DRAFTS_PER_QUESTION))
         # Step 33: the Cup searches AskNews latest news only (1 call a question), under its share of the plan.

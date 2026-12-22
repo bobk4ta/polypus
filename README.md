@@ -36,8 +36,8 @@ For each question:
      synthesis that starts "As of <date>". The forecasters get this brief, not raw search results.
    - A matching public forecast (same event, criteria and deadline) is the stated starting point of
      each forecast; the latest dated value of a price or count is the one that counts.
-3. **Multi-provider ensemble.** Six draft forecasts from six models on four providers:
-   three free OpenRouter models (Nemotron 3 Ultra, Nemotron 3.5 Super VL, GLM 5.3),
+3. **Multi-provider ensemble.** Five draft forecasts from five models on four providers:
+   two free OpenRouter models (Nemotron 3 Ultra, Nemotron 3.5 Super VL),
    gpt-5-mini (Azure), Gemini 3.6 Flash (Google AI Studio free tier) and qwen3.8-27b (Groq free tier).
    A model whose key is missing, or that is rate-limited or capped, is left out; a question needs at
    least 3 drafts from at least 2 providers, otherwise it is skipped and retried on a later run.

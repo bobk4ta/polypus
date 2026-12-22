@@ -238,7 +238,7 @@ class BotTest(unittest.TestCase):
     def test_three_models_median_posts_the_share(self) -> None:
         predictions = [
             self.forecast(model, reasoning(str(RECORD), f"{chance:.0%}", *pairs), pairs)
-            for model, (chance, pairs) in zip(main.ENSEMBLE_MODELS, MODEL_ANSWERS)
+            for model, (chance, pairs) in zip([*main.ENSEMBLE_MODELS, main.providers.AZURE_GPT5_MINI], MODEL_ANSWERS, strict=True)
         ]
         self.assertTrue(all(isinstance(p, ExactBoundsDistribution) for p in predictions))
         posted = asyncio.run(self.bot._aggregate_predictions(predictions, nvda()))

@@ -36,8 +36,12 @@ from forecasting_tools import (  # noqa: E402
 from numeric_floor import ExactBoundsDistribution, StatusQuo, status_quo_share  # noqa: E402
 from providers import AZURE_GPT5_MINI, GEMINI_CRITIC, GEMINI_FLASH, GROQ_QWEN, ProviderLedger, ProviderRegistry  # noqa: E402
 
-OR1, OR2, OR3 = main.ENSEMBLE_MODELS
-ALL_MODELS = tp.ALL_MODELS
+OR1, OR2 = main.ENSEMBLE_MODELS
+# The critic's voting rules are tested on six drafts. The real line-up has five since step 35, so the
+# third is a made-up free model, allowed only while these tests run.
+OR3 = "test/third-draft:free"
+ALL_MODELS = [OR1, OR2, OR3, *main.EXTRA_DRAFT_MODELS]
+THIRD_SPEC = providers.ModelSpec(f"openrouter/{OR3}", "openrouter", OR3, 60_000, 0, token_param="")
 
 
 def review(*lines: str, own: str = "The criteria require a strike on the mainland.\nProbability: 40%") -> str:
@@ -244,9 +248,12 @@ class CriticCapTest(unittest.TestCase):
 
 class CritiqueTestCase(unittest.TestCase):
     def setUp(self) -> None:
+        patcher = mock.patch.dict(providers.MODELS, {THIRD_SPEC.name: THIRD_SPEC})
+        patcher.start()
+        self.addCleanup(patcher.stop)
         tp.patch_send(self)
         self.guards = tp.make_guards()
-        self.bot = tp.make_bot(self.guards)
+        self.bot = tp.make_bot(self.guards, models=ALL_MODELS)
         self.bot.critic_llms = main.critic_llms()
         # Critic answers by model: text, or an exception to raise.
         self.answers: dict[str, object] = {GEMINI_CRITIC: review(*ALL_KEEP), AZURE_GPT5_MINI: review(*ALL_KEEP)}
@@ -352,7 +359,7 @@ class CritiqueTest(CritiqueTestCase):
                      "How to use public forecasts and figures in the research"):
             self.assertIn(part, prompt)
         self.assertNotIn("Draft 7", prompt)
-        for name in ("nemotron", "glm", "gpt-5", "gemini", "qwen", "*Model*"):  # no model names
+        for name in ("nemotron", "gpt-5", "gemini", "qwen", "*Model*"):  # no model names
             self.assertNotIn(name, prompt)
 
     def test_revision_request(self) -> None:
@@ -461,7 +468,7 @@ class CritiqueTest(CritiqueTestCase):
         self.answers[GEMINI_CRITIC] = review(*ALL_KEEP, own="Impossible.\nProbability: 0%")
         self.assertEqual(self.run_bot(dict.fromkeys(ALL_MODELS, 0.01)).prediction, 0.02)
         # Also without a critic (v4.3 / v5.0 configurations).
-        plain = tp.make_bot(None, utility=False)
+        plain = tp.make_bot(None, models=ALL_MODELS, utility=False)
         self.assertEqual(asyncio.run(plain._aggregate_predictions([0.99, 0.99, 0.5], tp.question())), 0.98)
         self.assertEqual(asyncio.run(plain._aggregate_predictions([0.01, 0.01], tp.question())), 0.02)
         self.assertEqual(asyncio.run(plain._aggregate_predictions([0.1, 0.3, 0.9], tp.question())), 0.3)
@@ -704,7 +711,7 @@ class GuardedCriticCallTest(unittest.TestCase):
 
         registry = ProviderRegistry(env=tp.ALL_KEYS, transport=httpx.MockTransport(api), sleep=no_sleep)
         guards = RunGuards(providers=registry, max_llm_calls=10, max_metaculus_requests=0).install()
-        bot = tp.make_bot(guards)
+        bot = tp.make_bot(guards, models=ALL_MODELS)
         bot.critic_llms = main.critic_llms()
         drafts = [(OR1, ReasonedPrediction(prediction_value=0.2, reasoning="a")),
                   (AZURE_GPT5_MINI, ReasonedPrediction(prediction_value=0.4, reasoning="b"))]

@@ -222,8 +222,8 @@ class RunOutcomeTest(unittest.TestCase):
     def test_partly_skipped_run_succeeds(self) -> None:
         reports = self.reports(
             [
-                self.outcomes(0.2, 0.3, 0.4),
-                self.outcomes(0.2, ValueError("unparseable"), TimeoutError()),
+                self.outcomes(0.2, 0.3),
+                self.outcomes(ValueError("unparseable"), TimeoutError()),
             ]
         )
         outcome = main.classify_run(reports, self.guards)
@@ -240,7 +240,7 @@ class RunOutcomeTest(unittest.TestCase):
         self.assertIn("https://www.metaculus.com/questions/2", summary)
 
     def test_all_attempted_skipped_fails(self) -> None:
-        down = self.outcomes(TimeoutError(), TimeoutError(), 0.5)
+        down = self.outcomes(TimeoutError(), 0.5)
         outcome = main.classify_run(self.reports([down, down]), self.guards)
         self.assertEqual(len(outcome.skipped), 2)
         self.assertEqual(outcome.exit_code, 1)
@@ -252,7 +252,7 @@ class RunOutcomeTest(unittest.TestCase):
         rejected = litellm.AuthenticationError(
             message="No auth credentials found", llm_provider="openrouter", model="m"
         )
-        reports = self.reports([self.outcomes(0.2, 0.3, 0.4), self.outcomes(rejected, rejected, 0.5)])
+        reports = self.reports([self.outcomes(0.2, 0.3), self.outcomes(rejected, 0.5)])
         outcome = main.classify_run(reports, self.guards)
         self.assertEqual(outcome.skipped, [])
         self.assertEqual(outcome.exit_code, 1)
@@ -262,7 +262,7 @@ class RunOutcomeTest(unittest.TestCase):
         self.assertEqual(main.classify_run([], self.guards).exit_code, 0)
 
     def test_asknews_off_does_not_fail(self) -> None:
-        outcome = main.classify_run(self.reports([self.outcomes(0.2, 0.3, 0.4)]), self.guards)
+        outcome = main.classify_run(self.reports([self.outcomes(0.2, 0.3)]), self.guards)
         self.assertEqual(outcome.exit_code, 0)
         summary = main.run_summary_markdown(outcome, self.guards, "RateLimitExceededError")
         self.assertIn("turned off after an error (RateLimitExceededError)", summary)
@@ -272,7 +272,7 @@ class RunOutcomeTest(unittest.TestCase):
         self.guards.metaculus_rate_limited = True
         stop = MetaculusRateLimited("Metaculus returned 429; stopping without retry")
         outcome = main.classify_run(
-            self.reports([self.outcomes(0.2, 0.3, 0.4)]) + [stop], self.guards
+            self.reports([self.outcomes(0.2, 0.3)]) + [stop], self.guards
         )
         self.assertEqual(outcome.exit_code, 0, outcome.problems)
         self.assertTrue(outcome.stopped_on_metaculus_429)
@@ -293,7 +293,7 @@ class RunOutcomeTest(unittest.TestCase):
 
     def test_llm_cap_fails(self) -> None:
         self.guards.budget_exceeded = True
-        outcome = main.classify_run(self.reports([self.outcomes(0.2, 0.3, 0.4)]), self.guards)
+        outcome = main.classify_run(self.reports([self.outcomes(0.2, 0.3)]), self.guards)
         self.assertEqual(outcome.exit_code, 1)
 
 
