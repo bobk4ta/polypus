@@ -211,7 +211,7 @@ PER_FORECAST: dict[str, int] = {
     "groq-qwen3.8-27b": 1,
     "azure-gpt-5-mini": 6,  # step 36: 3 drafts, the critic, a revision, a retry
 }
-AZURE_USD_PER_FORECAST = 0.035  # step 36: those six at about $0.006 each
+AZURE_USD_PER_FORECAST = 0.06  # step 36: above the live check of 2027-01-01 ($0.053 for five requests)
 EXA_PER_FORECAST = 2
 TAVILY_PER_FORECAST = 3
 GROQ_TOKENS_PER_FORECAST = GROQ_TOKENS_PER_DRAFT_WORST
