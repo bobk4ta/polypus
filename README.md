@@ -190,7 +190,9 @@ Cup runs.
 
 It expects the secrets above and `CUP_GUARD_TOKEN` (a fine-grained token with Actions: read on the Cup's repository
 only). Repository variables: `BOT_WORKFLOW_HOME`, `CUP_REPO`, `MINIBENCH_ENABLED` (`true` turns MiniBench on),
-`TOURNAMENT_ENABLED` and `TOURNAMENT_PROJECT` (unset: the seasonal tournament is off).
+`TOURNAMENT_ENABLED` and `TOURNAMENT_PROJECT` (unset: the seasonal tournament is off). `MEASURED_DATA=false`
+turns the measured data off. The workflow input `data_check` fetches four fixed examples from its sources and
+forecasts nothing.
 
 ## License
 
