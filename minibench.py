@@ -152,7 +152,9 @@ SHARES: dict[str, int] = {
     "openrouter": 12,  # 50 (whole account) - Cup 35 - margin 3 (failed requests count)
     # Step 29: Groq's share is in tokens (GROQ_TOKENS_PER_DAY); this request count is only a backstop.
     "groq-qwen3.8-27b": 60,
-    "azure-gpt-5-mini": 60,  # requests; the dollars below are what binds
+    # Step 36: 60 -> 400. On 2026-12-28 the 60 bound with a third of the day's dollars left, and the last
+    # questions got no gpt-5-mini draft. A question takes 3 drafts, sometimes the critic and a revision.
+    "azure-gpt-5-mini": 400,
 }
 # Groq qwen3.8-27b, free: 30 requests and 8,000 tokens a minute, 1,000 requests and 200,000 tokens
 # a day (console.groq.com/docs/rate-limits, read 2026-12-06): the tokens a day bind long before the
@@ -179,8 +181,14 @@ QUOTA_ZONES: dict[str, ZoneInfo] = {
     "groq-qwen3.8-27b": ZoneInfo("UTC"),
     "azure-gpt-5-mini": ZoneInfo("UTC"),
 }
-AZURE_USD_PER_RUN = 0.15
-AZURE_USD_PER_DAY = 0.50
+# Step 36: the student credit has about $90 left until November 2027 and was barely used ($0.15 a run and $0.50 a
+# day before). The month is a hard stop kept in the ledger.
+AZURE_USD_PER_RUN = 0.75
+AZURE_USD_PER_DAY = 2.00
+AZURE_USD_PER_MONTH = 12.00
+# What this month is taken to have used on top of its forecasts when the ledger is lost (failed questions, live
+# checks): a lost ledger never reads as zero. Written into the new ledger, so it counts until the month ends.
+AZURE_USD_LOST_LEDGER = 1.00
 # Exa: $10 a month = 2,500 lite searches. Step 29: the local pass is over (its allowance is 0 until
 # a new pass is decided), so MiniBench gets a monthly share: 2,500 - Cup 31 x 6 - 64 (Test Bot runs,
 # margin) = 2,250. Monthly rather than daily, because a round's first day has about 40 questions.
@@ -201,49 +209,51 @@ PER_FORECAST: dict[str, int] = {
     "gemini-3.1-flash-lite": 0,
     "openrouter": 3,
     "groq-qwen3.8-27b": 1,
-    "azure-gpt-5-mini": 1,
+    "azure-gpt-5-mini": 6,  # step 36: 3 drafts, the critic, a revision, a retry
 }
-AZURE_USD_PER_FORECAST = 0.008
+AZURE_USD_PER_FORECAST = 0.035  # step 36: those six at about $0.006 each
 EXA_PER_FORECAST = 2
 TAVILY_PER_FORECAST = 3
 GROQ_TOKENS_PER_FORECAST = GROQ_TOKENS_PER_DRAFT_WORST
 
-# ---------------------------------------------------------------- drafts per question (step 29)
+# ---------------------------------------------------------------- drafts per question (steps 29 and 36)
 
-# A question gets at most this many drafts. The free shares cannot give every question of a
-# round's first day (about 40) four drafts, so a question takes no more than it needs and the
-# shares reach as many questions as possible. Models are chosen one per provider first, the
-# provider with the most room in its share first, then a second model of a provider with room.
-# Step 30: the target is 4 (DRAFT_TARGET) while the shares cover every question still to forecast
-# in their day at 4 drafts (`draft_target`), otherwise 2 (DRAFT_TARGET_LOW).
+# Answered drafts a question aims at. Step 36: always 4 on MiniBench (it was 2 while the free shares were tight) and
+# 6 on the seasonal tournament. The free providers ("partners") stay rationed by their shares: one partner draft a
+# question while they are tight, one of each partner when they cover every question left in their day
+# (`partner_drafts`). gpt-5-mini, paid from the student credit, fills up to the target with separate requests.
 DRAFT_TARGET = 4
-DRAFT_TARGET_LOW = 2
+TOURNAMENT_DRAFT_TARGET = 6
+REPEAT_QUOTA = "azure-gpt-5-mini"  # the one model that may draft a question several times
+REPEAT_DRAFTS = 3  # at most this many answered drafts of it per question
+REPEAT_ASKS = 4  # and at most this many requests for one (a failed one may be asked again once)
 # Step 31: a failed draft is not replaced this close to the question's close once another draft answered
 # (the critic, the post and the comment still have to fit).
 REPLACE_MARGIN = timedelta(minutes=6)
 # What one draft is taken to cost when the room in a share is counted.
 AZURE_USD_PER_DRAFT = 0.006  # measured: 3 Cup drafts $0.0168 (2026-12-06)
-# The Azure critic (the fallback when Gemini 3.8 Flash's share is used) runs only if this much of
-# Azure's day stays free for drafts after its worst case: drafts come first.
-AZURE_DRAFT_RESERVE_USD = 0.10
-# Azure as the critic: measured $0.0062-0.0063 (step 15); its worst case, as the simulations assume.
-AZURE_USD_PER_CRITIC = 0.0065
-AZURE_CRITIC_WORST_USD = 0.035
+# One Azure request at its limits (40,000 tokens in, 14,000 out): the registry sends none that might not fit.
+AZURE_USD_PER_CALL_WORST = 0.038
+# The Azure critic (the fallback when Gemini 3.8 Flash's share is used) runs only if this much of Azure's day and
+# month, and the requests for it, stay free for drafts after its worst case: drafts come first. Step 36: $0.10 ->
+# $0.40, the same fifth of the day as before (about 66 drafts, 22 questions).
+AZURE_DRAFT_RESERVE_USD = 0.40
 
 
 def plan_drafts(candidates: Iterable[tuple[str, str, str]], room: Mapping[str, float],
                 target: int = DRAFT_TARGET, day_room: Mapping[str, float] | None = None,
-                full: Mapping[str, float] | None = None, tried: Iterable[str] = ()) -> list[str]:
+                full: Mapping[str, float] | None = None, tried: Iterable[str] = (), one_each: bool = False) -> list[str]:
     """
     The draft models for one question: `candidates` are (model, provider, quota) of the models
     that can be called now, in the bot's order; `room` is how many more drafts each quota's share
     allows today. At most `target`, one per provider first, most room first; then more models of
     a provider while their quota has room. Ties keep the bot's order.
 
-    Step 31: with `day_room` (drafts left today per quota) and `full` (each whole share in drafts), only the
-    first model is the one with most room today; every further one is the one with the largest part of its
-    share left, so the partner of the big share rotates and each small share is used. `tried` are providers
-    already asked for this question (a replacement for a failed draft): the others come first.
+    Step 31: with `day_room` (drafts left today per quota) and `full` (each whole share in drafts), the model
+    with the largest part of its share left comes first, so the partners rotate and each small share is used.
+    `tried` are providers already asked for this question (a replacement for a failed draft): the others come
+    first. Step 36: only the partners are planned here (`plan_question`, `plan_replacements`); `one_each` True
+    never takes a second model of a provider, nor any of a tried one.
     """
     left = {quota: float(value) for quota, value in room.items()}
     pool = [(i, model, provider, quota) for i, (model, provider, quota) in enumerate(candidates)]
@@ -254,11 +264,9 @@ def plan_drafts(candidates: Iterable[tuple[str, str, str]], room: Mapping[str, f
         if day_room is None or full is None:
             return (left.get(quota, 0.0), 0.0)
         today = day_room.get(quota, 0.0)
-        if not chosen and not tried:
-            return (today, 0.0)
         return (today / max(full.get(quota, 0.0), 1.0), today)
 
-    for one_per_provider in (True, False):
+    for one_per_provider in (True,) if one_each else (True, False):
         while len(chosen) < target:
             options = [
                 (rank(quota), -i, model, provider, quota) for i, model, provider, quota in pool
@@ -326,8 +334,8 @@ class Outlook:
     """
     What the run knows about the questions still to forecast, set before each question: `todo` open
     questions without a forecast (the one about to start included), `opened` questions the round has
-    opened so far, the time of its first opening and whether it has a measured timing at all (the
-    MiniBench round; bot-testing-area has none and expects no more questions).
+    opened so far, the time of its first opening and whether more of the round's questions are to come.
+    Step 36: the seasonal tournament has no rounds; `per_day` is the rate its questions are expected at.
     """
 
     todo: int
@@ -335,33 +343,94 @@ class Outlook:
     opened: int = 0
     first_open: datetime | None = None
     expects_more: bool = True
+    per_day: float = 0.0
 
     def remaining(self, zone: ZoneInfo) -> float:
         """Questions still to forecast before the quota day in `zone` ends."""
         if not self.expects_more:
-            return float(self.todo)
+            hours = (quota_day_end(self.now, zone) - self.now).total_seconds() / 3600
+            return self.todo + self.per_day * hours / 24
         return self.todo + expected_openings(self.now, quota_day_end(self.now, zone), self.first_open, self.opened)
 
 
-def draft_target(candidates: Iterable[tuple[str, str, str]], day_room: Mapping[str, float],
-                 remaining: Mapping[str, float]) -> int:
+Candidate = tuple[str, str, str]  # (model, provider, quota), as for plan_drafts
+
+
+def draft_copy(model: str, number: int) -> str:
+    """The name of a model's n-th draft of one question: "azure/gpt-5-mini", "azure/gpt-5-mini#2", ..."""
+    return model if number == 1 else f"{model}#{number}"
+
+
+def drafted_by(name: str) -> str:
+    """The model behind a draft's name (draft_copy)."""
+    return name.split("#", 1)[0]
+
+
+def partner_drafts(partners: Iterable[Candidate], day_room: Mapping[str, float], remaining: Mapping[str, float],
+                   one_each: bool = True) -> int:
     """
-    Drafts for the next question: DRAFT_TARGET while every share still covers the questions left in its
-    day at that many drafts, otherwise DRAFT_TARGET_LOW. `candidates` as for plan_drafts; `day_room` is
-    what is left of each quota's share today in drafts (the per-run caps are not counted: a later run
-    has its own); `remaining` the questions still to forecast before each quota's day ends, this one
-    included. Two providers on as many questions as possible come before four drafts on a few.
+    How many partner drafts every question still to forecast today can have: for each quota what is left of its
+    share today (in drafts) over the questions left in its day, at most one draft a question (`one_each`) or one per
+    model; the sum, rounded down. `remaining` counts the question about to start.
+    """
+    models: dict[str, int] = {}
+    for _, _, quota in partners:
+        models[quota] = 1 if one_each else models.get(quota, 0) + 1
+    return int(sum(min(n, day_room.get(q, 0.0) / max(1.0, remaining.get(q, 1.0))) for q, n in models.items()) + 1e-9)
+
+
+def _split(candidates: Iterable[Candidate]) -> tuple[list[Candidate], str | None]:
+    candidates = list(candidates)
+    own = next((model for model, _, quota in candidates if quota == REPEAT_QUOTA), None)
+    return [c for c in candidates if c[2] != REPEAT_QUOTA], own
+
+
+def plan_question(candidates: Iterable[Candidate], room: Mapping[str, float], target: int, day_room: Mapping[str, float],
+                  remaining: Mapping[str, float], full: Mapping[str, float]) -> list[str]:
+    """
+    Step 36: the first drafts of a question, in the bot's order (draft names, see draft_copy). One partner draft while
+    the partners' shares are tight, up to one of each when they cover every question left in their day; gpt-5-mini
+    fills up to `target`, at most REPEAT_DRAFTS. When it can't (its limits), the partners give more, second models
+    included, as far as their shares cover that for every question left.
     """
     candidates = list(candidates)
-    plan = plan_drafts(candidates, day_room, target=DRAFT_TARGET)
-    per_quota: dict[str, int] = {}
-    for model in plan:
-        quota = next(q for m, _, q in candidates if m == model)
-        per_quota[quota] = per_quota.get(quota, 0) + 1
-    for quota, drafts in per_quota.items():
-        if day_room.get(quota, 0.0) + 1e-9 < drafts * remaining.get(quota, 1.0):
-            return DRAFT_TARGET_LOW
-    return DRAFT_TARGET
+    partners, own = _split(candidates)
+    own_left = min(REPEAT_DRAFTS, int(room.get(REPEAT_QUOTA, 0.0))) if own is not None else 0
+    wanted = min(partner_drafts(partners, day_room, remaining), target - min(own_left, 1))
+    one_each = wanted + own_left >= target
+    if not one_each:
+        wanted = min(partner_drafts(partners, day_room, remaining, one_each=False), target - own_left)
+    chosen = plan_drafts(partners, room, target=max(1, wanted), day_room=day_room, full=full, one_each=one_each)
+    copies = [draft_copy(own, n) for n in range(1, min(own_left, target - len(chosen)) + 1)] if own is not None else []
+    order = [model for model, _, _ in candidates]
+    return sorted(chosen + copies, key=lambda name: order.index(drafted_by(name)))
+
+
+def plan_replacements(candidates: Iterable[Candidate], room: Mapping[str, float], need: int, asked: Iterable[str],
+                      answered: Iterable[str], tried: Iterable[str], day_room: Mapping[str, float],
+                      full: Mapping[str, float]) -> list[str]:
+    """
+    Steps 31 and 36: up to `need` more drafts after failures. First partners with share left that were not asked
+    for this question (`tried`: the providers that were), then gpt-5-mini within REPEAT_DRAFTS, then another model
+    of a partner already asked. `asked` and `answered` are draft names.
+    """
+    asked, tried = list(asked), set(tried)
+    partners, own = _split(candidates)
+    partners = [c for c in partners if c[0] not in asked]
+    chosen = plan_drafts(partners, room, target=need, day_room=day_room, full=full, tried=tried, one_each=True)
+    if own is not None:
+        mine = sum(drafted_by(name) == own for name in asked)
+        done = sum(drafted_by(name) == own for name in answered)
+        more = min(need - len(chosen), REPEAT_DRAFTS - done, REPEAT_ASKS - mine, int(room.get(REPEAT_QUOTA, 0.0)))
+        chosen += [draft_copy(own, mine + n) for n in range(1, more + 1)]
+    if len(chosen) < need:
+        left = dict(room)
+        for model, _, quota in partners:
+            if model in chosen:
+                left[quota] = left.get(quota, 0.0) - 1
+        chosen += plan_drafts([c for c in partners if c[0] not in chosen], left, target=need - len(chosen),
+                              day_room=day_room, full=full, tried=tried)
+    return chosen
 
 
 def is_minibench_project(project: Mapping[str, Any] | None) -> bool:
@@ -434,6 +503,7 @@ class Usage:
     forecasts_today_utc: int
     exa_month: int = 0
     groq_tokens: int = 0
+    azure_usd_month: float = 0.0
 
 
 def stateless_usage(times: Iterable[datetime], now: datetime) -> Usage:
@@ -458,6 +528,7 @@ def stateless_usage(times: Iterable[datetime], now: datetime) -> Usage:
         forecasts_today_utc=utc_today,
         exa_month=EXA_PER_FORECAST * this_month,
         groq_tokens=GROQ_TOKENS_PER_FORECAST * sum(1 for t in times if same_day(t, groq_zone)),
+        azure_usd_month=round(AZURE_USD_PER_FORECAST * this_month, 6),
     )
 
 
@@ -478,6 +549,7 @@ class Counted:
     known: int
     unknown: int
     mode: str  # "ledger" or "stateless"
+    azure_usd_month: float = 0.0
 
 
 def count_usage(
@@ -490,8 +562,12 @@ def count_usage(
     ledger_exa_month: int,
     ledger_tavily_month: int,
     searches_known: bool = True,
+    ledger_azure_usd_month: float = 0.0,
 ) -> Counted:
-    """`known_posts` None: the ledger keeps no record of forecasts (fallback). See Counted."""
+    """
+    `known_posts` None: the ledger keeps no record of forecasts (fallback). See Counted. Step 36: Azure's month is
+    counted the same way, and without such a record it also gets AZURE_USD_LOST_LEDGER, so it is never zero.
+    """
     forecasts = list(forecasts)
     every = stateless_usage([when for _, when in forecasts], now)
     if known_posts is None:
@@ -502,6 +578,8 @@ def count_usage(
             exa_month=max(int(ledger_exa_month), every.exa_month),
             tavily_month=max(int(ledger_tavily_month), every.tavily_month),
             known=0, unknown=len(forecasts), mode="stateless",
+            azure_usd_month=round(
+                max(float(ledger_azure_usd_month), every.azure_usd_month) + AZURE_USD_LOST_LEDGER, 6),
         )
     known = set(known_posts)
     unknown = stateless_usage([when for post, when in forecasts if post not in known], now)
@@ -515,6 +593,7 @@ def count_usage(
         known=sum(1 for post, _ in forecasts if post in known),
         unknown=sum(1 for post, _ in forecasts if post not in known),
         mode="ledger",
+        azure_usd_month=round(float(ledger_azure_usd_month) + unknown.azure_usd_month, 6),
     )
 
 

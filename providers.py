@@ -352,6 +352,12 @@ class ProviderLedger:
             days[day] = round(float(days.get(day, 0.0)) + amount, 6)
         self.save()
 
+    def add_month_usd(self, name: str, amount: float) -> None:
+        """Dollars of this month that belong to no day (step 36: what a lost ledger may have held)."""
+        months = self.data["usd"].setdefault(name, {})
+        months[self._month()] = round(float(months.get(self._month(), 0.0)) + amount, 6)
+        self.save()
+
     def day_usd(self, name: str) -> float:
         """Dollars recorded today (UTC); 0 unless the ledger tracks days (MiniBench)."""
         return float(self.data.get("usd_days", {}).get(name, {}).get(self._day("UTC"), 0.0))
@@ -430,6 +436,8 @@ class ProviderRegistry:
         day_floors: Mapping[str, int] | None = None,
         azure_usd_day_cap: float | None = None,
         azure_usd_day_floor: float = 0.0,
+        azure_usd_month_cap: float | None = None,
+        azure_usd_month_floor: float = 0.0,
         day_token_caps: Mapping[str, int] | None = None,
         day_token_floors: Mapping[str, int] | None = None,
     ) -> None:
@@ -442,6 +450,12 @@ class ProviderRegistry:
         self.day_floors: dict[str, int] = dict(day_floors or {})
         self.azure_usd_day_cap = azure_usd_day_cap
         self.azure_usd_day_floor = azure_usd_day_floor
+        # Step 36, MiniBench only: a hard stop per calendar month (UTC), and a floor for what this month used.
+        self.azure_usd_month_cap = azure_usd_month_cap
+        self.azure_usd_month_floor = azure_usd_month_floor
+        # Worst case of the Azure calls in flight (several drafts of one question run at once), so that
+        # together they can't pass a cap that each of them alone would still fit under.
+        self.azure_usd_in_flight = 0.0
         # Step 29, MiniBench only (empty for the Cup): a share in tokens per quota day (Groq's free
         # limit that binds is 200,000 tokens a day), and a floor for what was used before this run.
         # A call is sent only if its worst case (estimated prompt + maximum output) fits; afterwards
@@ -530,7 +544,7 @@ class ProviderRegistry:
         if input_tokens > spec.max_input_tokens:
             return f"prompt too large (~{input_tokens} tokens, limit {spec.max_input_tokens})"
         if quota.provider == "azure":
-            worst = azure_cost(max(input_tokens, 1), spec.max_output_tokens)
+            worst = azure_cost(max(input_tokens, 1), spec.max_output_tokens) + self.azure_usd_in_flight
             if self.azure_usd >= self.azure_usd_cap or self.azure_usd + worst > self.azure_usd_cap:
                 return (
                     f"Azure cost cap: ${self.azure_usd:.4f} estimated this run, cap "
@@ -541,6 +555,13 @@ class ProviderRegistry:
                 if today >= self.azure_usd_day_cap or today + worst > self.azure_usd_day_cap:
                     return (
                         f"Azure day cap: ${today:.4f} today, cap ${self.azure_usd_day_cap:.2f} "
+                        f"(next call could cost ${worst:.4f})"
+                    )
+            if self.azure_usd_month_cap is not None:
+                month = self.azure_month_usd()
+                if month >= self.azure_usd_month_cap or month + worst > self.azure_usd_month_cap:
+                    return (
+                        f"Azure month cap: ${month:.4f} this month, cap ${self.azure_usd_month_cap:.2f} "
                         f"(next call could cost ${worst:.4f})"
                     )
         return None
@@ -567,6 +588,9 @@ class ProviderRegistry:
     def azure_day_usd(self) -> float:
         return max(self.ledger.day_usd("azure"), self.azure_usd_day_floor + self.azure_usd)
 
+    def azure_month_usd(self) -> float:
+        return max(self.ledger.month_usd("azure"), self.azure_usd_month_floor + self.azure_usd)
+
     def provider_off(self, model: str) -> bool:
         """True when the model can't be used at all in this run (not just for one oversized prompt)."""
         reason = self.unavailable_reason(model)
@@ -589,8 +613,14 @@ class ProviderRegistry:
             reason = self.unavailable_reason(llm.model, tokens)
             if reason is not None:
                 raise ProviderUnavailable(f"{llm.model}: {reason}")
+            if await self._pace(quota):
+                # Step 36: other calls of this quota were sent while this one waited; the caps are read again.
+                reason = self.unavailable_reason(llm.model, tokens)
+                if reason is not None:
+                    raise ProviderUnavailable(f"{llm.model}: {reason}")
             charge_total()  # the run's total LLM cap; raises LlmCallBudgetExceeded
-            await self._pace(quota)
+            in_flight = azure_cost(tokens, spec.max_output_tokens) if quota.provider == "azure" else 0.0
+            self.azure_usd_in_flight += in_flight
             self.calls[quota.name] += 1
             self.model_calls[llm.model] = self.model_calls.get(llm.model, 0) + 1
             self.ledger.add_call(quota)
@@ -613,18 +643,24 @@ class ProviderRegistry:
                 if wait is None:
                     raise
                 logger.warning(f"{llm.model}: {self._describe(e)}; one retry in {wait:.0f} s")
+                self.azure_usd_in_flight -= in_flight
+                in_flight = 0.0
                 await self._sleep(wait)
                 continue
+            finally:
+                self.azure_usd_in_flight -= in_flight
             logger.info(f"{llm.model}: answered in {self._clock() - started:.1f} s")
             return response
         raise AssertionError("unreachable")
 
-    async def _pace(self, quota: Quota) -> None:
+    async def _pace(self, quota: Quota) -> bool:
+        """Wait for the quota's next slot; True if it had to wait."""
         now = self._clock()
         start = max(now, self._next_ok.get(quota.name, 0.0))
         self._next_ok[quota.name] = start + quota.min_interval
         if start > now:
             await self._sleep(start - now)
+        return start > now
 
     @staticmethod
     def _describe(error: Exception) -> str:

@@ -85,11 +85,11 @@ from market_apis import MarketResearcher, MarketResult
 from numeric_floor import (
     ExactBoundsDistribution,
     StatusQuo,
-    apply_status_quo,
-    exact_bounds_distribution,
     parse_status_quo,
     status_quo_direction,
+    status_quo_distribution,
     status_quo_share,
+    tailed_distribution,
 )
 from tavily_news import TavilyResearcher, TavilyResult
 
@@ -97,12 +97,12 @@ dotenv.load_dotenv()
 logger = logging.getLogger(__name__)
 
 # Posted as the first line of every forecast comment, to compare results by version.
-BOT_VERSION = "v5.2 (multi-provider ensemble + critic, weekly updates, news: Tavily + Exa + market APIs)"
-# The per-question forecasting pipeline (prompts, models, research, critic). v5.2
-# changed only which Cup questions a run picks, not how a question is forecast, so
-# this stays v5.1. Change it, not only BOT_VERSION, after any change to a prompt
+BOT_VERSION = "v5.3 (multi-provider ensemble + critic, own CDF tails, repeated gpt-5-mini drafts, weekly updates, news: Tavily + Exa + market APIs)"
+# The per-question forecasting pipeline (prompts, models, research, critic, CDFs). v5.2
+# changed only which Cup questions a run picks; v5.3 (step 36) changed the CDFs of numeric
+# and date forecasts. Change it, not only BOT_VERSION, after any change to a prompt
 # or to the pipeline.
-PIPELINE_VERSION = "v5.1"
+PIPELINE_VERSION = "v5.3"
 
 # Forecasting ensemble: every question is forecast once by each model and the
 # median is posted. Free OpenRouter models only (IDs ending in ":free"; cost
@@ -150,6 +150,9 @@ PARSER_TRIES = 2
 # market prices) instead of the full one (synthesis + source digests).
 COMPACT_BRIEF_MODELS = {providers.GROQ_QWEN}
 MAX_COMPACT_BRIEF_CHARS = 3800
+COMPACT_BRIEF_CUT = " … (cut)"
+# Step 36, MiniBench: a long question leaves less room; with less than this of the brief the model is not asked.
+MIN_COMPACT_BRIEF_CHARS = 1000
 COMPACT_BRIEF_NOTE = (
     "(Your answer has a strict length limit: write at most 350 words of reasoning in total, "
     "then the final answer in the required format.)"
@@ -175,6 +178,8 @@ UPDATE_CLOSING_SOON_HOURS = 24
 LLM_CALLS_PER_QUESTION_WORST_CASE = (
     4 + 2 * (len(ENSEMBLE_MODELS) + len(EXTRA_DRAFT_MODELS)) + 1 + critic.MAX_REVISIONS_PER_QUESTION
 )
+# Step 36: on MiniBench and the tournament gpt-5-mini may be asked several times for one question.
+MINIBENCH_LLM_CALLS_PER_QUESTION = LLM_CALLS_PER_QUESTION_WORST_CASE + 2 * (minibench.REPEAT_ASKS - 1)
 # A posted question: the forecast and the comment.
 METACULUS_REQUESTS_PER_QUESTION = 2
 
@@ -202,14 +207,16 @@ def free_openrouter_llm(temperature: float) -> GeneralLlm:
 
 
 def registry_name(model: str) -> str:
-    """The providers.MODELS name of an ensemble entry (OpenRouter entries are bare ids)."""
+    """The providers.MODELS name of an ensemble entry or draft name (OpenRouter entries are bare ids)."""
+    model = minibench.drafted_by(model)
     return model if model in providers.MODELS else f"openrouter/{model}"
 
 
 def ensemble_llm(model: str) -> GeneralLlm:
     # No fallbacks: a model that fails is left out of the median rather than
     # silently replaced by another ensemble member. The provider registry
-    # retries once (free endpoints return transient 429s).
+    # retries once (free endpoints return transient 429s). `model` may be a draft name ("...#2", step 36).
+    model = minibench.drafted_by(model)
     if model in providers.MODELS:  # Azure, Gemini, Groq: one plain chat request (providers.py)
         return GeneralLlm(model=model, temperature=0.3, timeout=providers.MODELS[model].timeout, allowed_tries=1)
     return GeneralLlm(
@@ -509,6 +516,25 @@ def market_keywords(queries: SearchQueries) -> str:
 _current_forecaster: ContextVar[GeneralLlm | None] = ContextVar(
     "_current_forecaster", default=None
 )
+# The name of the draft being written (minibench.draft_copy), for what is kept per draft; None outside drafts.
+_current_draft: ContextVar[str | None] = ContextVar("current_draft", default=None)
+
+
+class _PromptBuilt(Exception):
+    """polypus._prompt_chars: the forecast prompt is ready, and nothing is sent."""
+
+    def __init__(self, chars: int) -> None:
+        super().__init__(chars)
+        self.chars = chars
+
+
+class _PromptMeasure:
+    """Stands in for a forecaster LLM: takes the prompt's length instead of calling a model."""
+
+    model = "prompt-measure"
+
+    async def invoke(self, prompt: Any, system_prompt: str | None = None) -> str:
+        raise _PromptBuilt(len(str(prompt)))
 
 
 # "asknews/news-summaries" research (polypus._search_asknews) makes one
@@ -1198,6 +1224,8 @@ class polypus(ForecastBot):  # noqa: N801
         self._research_records: dict[str, ResearchRecord] = {}
         # Per question page URL: the short brief for COMPACT_BRIEF_MODELS.
         self._compact_briefs: dict[str, str] = {}
+        # Step 36, MiniBench: questions whose prompt leaves those models no room for a useful brief.
+        self._no_compact_brief: set[str] = set()
         # Per numeric question page URL: (model, status quo, direction) for each
         # model that stated one and had it applied, for the comment.
         self._status_quos: dict[str, list[tuple[str, StatusQuo, str]]] = {}
@@ -1285,36 +1313,46 @@ class polypus(ForecastBot):  # noqa: N801
     ##################################### ENSEMBLE #####################################
 
     def _draft_models_for(self, question: MetaculusQuestion) -> list[str]:
-        """The draft models for this question: all of them, or on MiniBench the share-aware plan (step 29)."""
+        """
+        The drafts for this question: one per model, or on MiniBench and the tournament the share-aware plan
+        (steps 29 and 36: partners as their shares allow, gpt-5-mini up to the target).
+        """
         if self.minibench_target is None or self.run_guards is None:
             return list(self.ensemble_models)
         registry = self.run_guards.providers
-        candidates = [
+        candidates = self._draft_candidates(question)
+        outlook = self.minibench_outlook
+        target = minibench.TOURNAMENT_DRAFT_TARGET if self.minibench_target == "tournament" else minibench.DRAFT_TARGET
+        self.draft_targets[question.page_url] = target
+        planned = minibench.plan_question(
+            candidates, minibench_room(registry), target, day_room=minibench_room(registry, per_run=False),
+            # Without an outlook (only in tests) this question is the only one left.
+            remaining={} if outlook is None else {
+                quota: outlook.remaining(minibench.QUOTA_ZONES[quota]) for _, _, quota in candidates},
+            full=minibench_full_shares(registry),
+        )
+        self._planned_drafts[question.page_url] = len(planned)
+        return planned
+
+    def _draft_candidates(self, question: MetaculusQuestion) -> list[minibench.Candidate]:
+        """MiniBench: the (model, provider, quota) that can draft this question now."""
+        assert self.run_guards is not None
+        registry = self.run_guards.providers
+        return [
             (model, providers.provider_of(registry_name(model)), providers.MODELS[registry_name(model)].quota)
             for model in self.ensemble_models
             if registry.unavailable_reason(registry_name(model)) is None
+            and not (model in COMPACT_BRIEF_MODELS and question.page_url in self._no_compact_brief)
         ]
-        target = minibench.DRAFT_TARGET
-        if self.minibench_outlook is not None:
-            # Step 30: 4 drafts while the shares cover every question still to forecast in their day at 4, else 2.
-            target = minibench.draft_target(
-                candidates, minibench_day_room(registry, self.minibench_outlook),
-                {quota: self.minibench_outlook.remaining(minibench.QUOTA_ZONES[quota]) for _, _, quota in candidates},
-            )
-        self.draft_targets[question.page_url] = target
-        planned = minibench.plan_drafts(candidates, minibench_room(registry), target=target,
-                                        day_room=minibench_room(registry, per_run=False),
-                                        full=minibench_full_shares(registry))
-        self._planned_drafts[question.page_url] = len(planned)
-        return planned
 
     async def _replace_failed_drafts(
         self, question: MetaculusQuestion, research: str, models: list[str], outcomes: list[Any]
     ) -> tuple[list[str], list[Any]]:
         """
         MiniBench (step 31): while fewer drafts than the target answered, ask the next models with share left,
-        providers not yet asked first, until the target is reached or none is left. Returns every model asked
-        and its outcome. With the question near its close, one draft in hand is posted rather than replaced.
+        providers not yet asked first, then gpt-5-mini again (step 36), until the target is reached or none is
+        left. Returns every draft asked for and its outcome. With the question near its close, one draft in hand is
+        posted rather than replaced.
         """
         models, outcomes = list(models), list(outcomes)
         registry = self.run_guards.providers
@@ -1322,20 +1360,16 @@ class polypus(ForecastBot):  # noqa: N801
         while True:
             if any(isinstance(o, BaseException) and not isinstance(o, Exception) for o in outcomes):
                 break  # a run guard abort: split_ensemble_outcomes re-raises it
-            answered = sum(1 for o in outcomes if not isinstance(o, BaseException))
-            if answered >= target:
+            answered = [model for model, o in zip(models, outcomes, strict=True) if not isinstance(o, BaseException)]
+            if len(answered) >= target:
                 break
             if answered and self.minibench_deadline is not None and time.monotonic() >= self.minibench_deadline:
                 break
-            candidates = [
-                (model, providers.provider_of(registry_name(model)), providers.MODELS[registry_name(model)].quota)
-                for model in self.ensemble_models
-                if model not in models and registry.unavailable_reason(registry_name(model)) is None
-            ]
-            more = minibench.plan_drafts(
-                candidates, minibench_room(registry), target=target - answered,
-                day_room=minibench_room(registry, per_run=False), full=minibench_full_shares(registry),
+            more = minibench.plan_replacements(
+                self._draft_candidates(question), minibench_room(registry), need=target - len(answered),
+                asked=models, answered=answered,
                 tried={providers.provider_of(registry_name(model)) for model in models},
+                day_room=minibench_room(registry, per_run=False), full=minibench_full_shares(registry),
             )
             if not more:
                 break
@@ -1370,6 +1404,12 @@ class polypus(ForecastBot):  # noqa: N801
                 summary_report if self.use_research_summary_to_forecast else research
             )
         self._compact_briefs[question.page_url] = self._compact_brief(question, research, summary_report)
+        if self.minibench_target is not None and self.run_guards is not None:
+            brief = await self._fitted_compact_brief(question, self._compact_briefs[question.page_url])
+            if brief is None:
+                self._no_compact_brief.add(question.page_url)
+            else:
+                self._compact_briefs[question.page_url] = brief
         draft_models = self._draft_models_for(question)
         outcomes = await asyncio.gather(
             *(
@@ -1402,6 +1442,7 @@ class polypus(ForecastBot):  # noqa: N801
             predictions = await self._critique_and_revise(question, research_to_use, succeeded)
         finally:
             self._compact_briefs.pop(question.page_url, None)
+            self._no_compact_brief.discard(question.page_url)
         return ResearchWithPredictions(
             research_report=research,
             summary_report=summary_report,
@@ -1446,8 +1487,50 @@ class polypus(ForecastBot):  # noqa: N801
         else:
             brief = research
         if len(brief) > MAX_COMPACT_BRIEF_CHARS:
-            brief = brief[:MAX_COMPACT_BRIEF_CHARS].rsplit(" ", 1)[0] + " … (cut)"
+            brief = brief[:MAX_COMPACT_BRIEF_CHARS].rsplit(" ", 1)[0] + COMPACT_BRIEF_CUT
         return f"{brief}\n\n{COMPACT_BRIEF_NOTE}"
+
+    async def _fitted_compact_brief(self, question: MetaculusQuestion, brief: str) -> str | None:
+        """
+        MiniBench (step 36): `brief` cut so that the whole prompt (instructions, question, criteria) fits the input
+        limit of every model in COMPACT_BRIEF_MODELS, which otherwise refuses it without a request; None when less
+        than MIN_COMPACT_BRIEF_CHARS of it would be left.
+        """
+        limit = min(providers.MODELS[model].max_input_tokens for model in COMPACT_BRIEF_MODELS)
+        body = brief.removesuffix(COMPACT_BRIEF_NOTE).rstrip()
+        for _ in range(3):  # the prompt's own clean-up of the text can shift its length a little
+            length = await self._prompt_chars(question, brief)
+            over = 0 if length is None else length - (3 * limit - 1)  # providers.estimate_tokens: 3 characters a token
+            if over <= 0:
+                return brief
+            keep = len(body) - over - len(COMPACT_BRIEF_CUT)
+            if keep < MIN_COMPACT_BRIEF_CHARS:
+                return None
+            body = body.removesuffix(COMPACT_BRIEF_CUT)[:keep].rsplit(" ", 1)[0] + COMPACT_BRIEF_CUT
+            brief = f"{body}\n\n{COMPACT_BRIEF_NOTE}"
+        return None
+
+    async def _prompt_chars(self, question: MetaculusQuestion, research: str) -> int | None:
+        """The length of the forecast prompt with this research: built, never sent. None if it can't be told."""
+        forecasts = (
+            (BinaryQuestion, self._run_forecast_on_binary),
+            (MultipleChoiceQuestion, self._run_forecast_on_multiple_choice),
+            (DateQuestion, self._run_forecast_on_date),
+            (NumericQuestion, self._run_forecast_on_numeric),
+        )
+        build = next((run for kind, run in forecasts if isinstance(question, kind)), None)
+        if build is None:
+            return None
+
+        async def measure() -> int | None:
+            _current_forecaster.set(_PromptMeasure())  # type: ignore[arg-type]
+            try:
+                await build(question, research)  # type: ignore[arg-type]
+            except _PromptBuilt as built:
+                return built.chars
+            return None
+
+        return await asyncio.create_task(measure())  # its own task: the forecaster set there stays there
 
     @staticmethod
     def _require_complete(reasoning: str) -> None:
@@ -1459,6 +1542,7 @@ class polypus(ForecastBot):  # noqa: N801
         self, model: str, question: MetaculusQuestion, research: str, note: str = ""
     ) -> ReasonedPrediction:
         _current_forecaster.set(ensemble_llm(model))
+        _current_draft.set(model)
         if model in COMPACT_BRIEF_MODELS:
             research = self._compact_briefs.get(question.page_url, research)
         if note:  # a revision request: the critic's finding, after the research
@@ -1564,13 +1648,15 @@ class polypus(ForecastBot):  # noqa: N801
         before = len(status_quos)
         if own_text:
             _current_forecaster.set(reviewer)
+            _current_draft.set(None)
             try:
                 own = await self._reasoning_to_forecast(question, own_text)
             except Exception as e:
                 logger.warning(f"The critic's own forecast for {url} could not be read: {e!r}")
         status_quos[before:] = [(CRITIC_LABEL, sq, direction) for _, sq, direction in status_quos[before:]]
         # One model, one vote: if the critic also wrote a draft (the Azure fallback), its forecast
-        # as the critic, made after reading every draft, replaces that draft.
+        # as the critic, made after reading every draft, replaces that draft (the first, if it wrote several:
+        # the critic never adds to the votes its model already has).
         own_draft = None
         if own is not None:
             own_draft = next((i for i, (model, _) in enumerate(drafts) if registry_name(model) == reviewer.model), None)
@@ -1805,7 +1891,7 @@ class polypus(ForecastBot):  # noqa: N801
             return median_option_list(predictions)  # type: ignore[arg-type]
         aggregated = await super()._aggregate_predictions(predictions, question)
         if any(isinstance(p, ExactBoundsDistribution) for p in predictions):
-            # Keep a status-quo share at a closed bound in its bins when posted.
+            # Keep a status-quo share or a tail at a closed bound in its bins when posted.
             return ExactBoundsDistribution(**aggregated.model_dump())  # type: ignore[union-attr]
         return aggregated
 
@@ -2758,25 +2844,25 @@ class polypus(ForecastBot):  # noqa: N801
         """
         The model's percentiles as a distribution; if it stated a status quo value
         and chance of no change (see numeric_floor.py), that share goes on the
-        value and none on the impossible side. If that can't be applied, the
-        model's own percentiles are used.
+        value and 10% on the side it calls impossible. If that can't be applied, the
+        model's own percentiles are used. Step 36: both with numeric_floor's tails.
         """
         status_quo = parse_status_quo(reasoning)
         if status_quo is None:
-            return NumericDistribution.from_question(percentiles, question)
-        model = self._forecaster_llm().model.removeprefix("openrouter/")
+            return tailed_distribution(percentiles, question)
+        # The draft's name, so that repeated drafts of one model stay apart (step 36); the critic has none.
+        model = _current_draft.get() or self._forecaster_llm().model.removeprefix("openrouter/")
         try:
-            built = apply_status_quo(percentiles, question, status_quo)
-            if built is None:
+            distribution = status_quo_distribution(percentiles, question, status_quo)
+            if distribution is None:
                 raise ValueError("direction unclear or value outside the question's range")
-            distribution = exact_bounds_distribution(built, question)
             distribution.get_cdf()  # fail here, not when aggregating or posting
         except ValueError as e:
             logger.warning(
                 f"Status quo {status_quo} from {model_label(model)} not applied for "
                 f"{question.page_url} ({e}); using its percentiles as given"
             )
-            return NumericDistribution.from_question(percentiles, question)
+            return tailed_distribution(percentiles, question)
         direction = status_quo_direction(percentiles, status_quo.value)
         logger.info(
             f"Status quo for {question.page_url} from {model_label(model)}: {status_quo.value:g} "
@@ -2895,7 +2981,7 @@ class polypus(ForecastBot):  # noqa: N801
                 )
                 for percentile in date_percentile_list
             ]
-        prediction = NumericDistribution.from_question(percentile_list, question)
+        prediction = tailed_distribution(percentile_list, question)
         logger.info(
             f"Forecasted URL {question.page_url} with prediction: {prediction.declared_percentiles}."
         )
@@ -3438,6 +3524,7 @@ def count_minibench_usage(
         ledger_requests={name: ledger.day_count(quota) for name, quota in providers.QUOTAS.items()},
         ledger_groq_tokens=ledger.day_tokens(providers.QUOTAS[GROQ_QUOTA]),
         ledger_azure_usd=ledger.day_usd("azure"),
+        ledger_azure_usd_month=ledger.month_usd("azure"),
         ledger_exa_month=searches.exa_month(now),
         ledger_tavily_month=searches.tavily_month(now),
         searches_known=searches.loaded,
@@ -3451,6 +3538,7 @@ MINIBENCH_ONLY_SHARES = tournament.Shares(
     azure_usd_day=minibench.AZURE_USD_PER_DAY,
     exa_month=minibench.EXA_SEARCHES_PER_MONTH,
     tavily_month=minibench.TAVILY_SEARCHES_PER_MONTH,
+    azure_usd_month=minibench.AZURE_USD_PER_MONTH,
 )
 
 
@@ -3476,6 +3564,8 @@ def configure_minibench_quotas(
     registry.day_token_floors = {GROQ_QUOTA: usage.groq_tokens}
     registry.azure_usd_day_cap = max(0.0, shares.azure_usd_day - reserve.azure_usd)
     registry.azure_usd_day_floor = usage.azure_usd
+    registry.azure_usd_month_cap = max(0.0, shares.azure_usd_month - reserve.azure_usd_month)
+    registry.azure_usd_month_floor = usage.azure_usd_month
     registry.azure_usd_cap = min(registry.azure_usd_cap, minibench.AZURE_USD_PER_RUN)
     if isinstance(usage, minibench.Counted):
         exa_used, tavily_used = usage.exa_month, usage.tavily_month
@@ -3493,19 +3583,22 @@ def minibench_room(registry: providers.ProviderRegistry, per_run: bool = True) -
     How many more drafts each quota's MiniBench share allows (step 29; for minibench.plan_drafts).
     `per_run` False leaves out the run's own caps (the day's room, which a later run can still use).
     Groq's tokens count at what a draft is expected to use (settled to the real tokens after each call),
-    and none at all while a draft's worst case would not fit.
+    and none at all while a draft's worst case would not fit; Azure's dollars the same way. Step 36: Azure's
+    requests count too, not only its dollars, and its month.
     """
     room: dict[str, float] = {}
     for name, quota in providers.QUOTAS.items():
+        left: float = registry.day_cap(quota) - registry.day_used(quota)
+        if per_run:
+            left = min(left, registry.per_run[name] - registry.calls[name])
         if quota.provider == "azure":
             usd = registry.azure_usd_cap - registry.azure_usd if per_run else float("inf")
             if registry.azure_usd_day_cap is not None:
                 usd = min(usd, registry.azure_usd_day_cap - registry.azure_day_usd())
-            room[name] = max(0.0, usd) / minibench.AZURE_USD_PER_DRAFT
-            continue
-        left = registry.day_cap(quota) - registry.day_used(quota)
-        if per_run:
-            left = min(left, registry.per_run[name] - registry.calls[name])
+            if registry.azure_usd_month_cap is not None:
+                usd = min(usd, registry.azure_usd_month_cap - registry.azure_month_usd())
+            spare = usd - minibench.AZURE_USD_PER_CALL_WORST
+            left = min(left, 0.0 if spare < 0 else 1 + spare / minibench.AZURE_USD_PER_DRAFT)
         if name in registry.day_token_caps:
             tokens = registry.day_token_caps[name] - registry.day_tokens_used(quota)
             fits = 0 if tokens < minibench.GROQ_TOKENS_PER_DRAFT_WORST else (
@@ -3520,10 +3613,9 @@ def minibench_full_shares(registry: providers.ProviderRegistry) -> dict[str, flo
     """Each quota's whole MiniBench share for a day, in drafts (step 31; what minibench_room is a part of)."""
     full: dict[str, float] = {}
     for name, quota in providers.QUOTAS.items():
-        if quota.provider == "azure":
-            full[name] = (registry.azure_usd_day_cap or 0.0) / minibench.AZURE_USD_PER_DRAFT
-            continue
         drafts = float(registry.day_cap(quota))
+        if quota.provider == "azure":
+            drafts = min(drafts, (registry.azure_usd_day_cap or 0.0) / minibench.AZURE_USD_PER_DRAFT)
         if name in registry.day_token_caps:
             spare = registry.day_token_caps[name] - minibench.GROQ_TOKENS_PER_DRAFT_WORST
             drafts = min(drafts, float(1 + spare // minibench.GROQ_TOKENS_PER_DRAFT_EXPECTED))
@@ -3531,32 +3623,23 @@ def minibench_full_shares(registry: providers.ProviderRegistry) -> dict[str, flo
     return full
 
 
-def minibench_day_room(registry: providers.ProviderRegistry, outlook: minibench.Outlook) -> dict[str, float]:
-    """
-    The room in each share for the rest of its day, in drafts, to set against the questions still to
-    forecast (step 30). Azure's dollars also pay the critic when Gemini 3.8 Flash's share is used up,
-    but the critic only runs while the draft reserve stays free (minibench_azure_critic_refusal).
-    """
-    room = minibench_room(registry, per_run=False)
-    azure = next((name for name, quota in providers.QUOTAS.items() if quota.provider == "azure"), None)
-    if azure is not None and registry.azure_usd_day_cap is not None:
-        usd = max(0.0, registry.azure_usd_day_cap - registry.azure_day_usd())
-        critic_quota = providers.QUOTAS["gemini-3.8-flash"]
-        critic_left = max(0, registry.day_cap(critic_quota) - registry.day_used(critic_quota))
-        without_gemini = max(0.0, outlook.remaining(minibench.QUOTA_ZONES[azure]) - critic_left)
-        critic_usd = min(without_gemini * minibench.AZURE_USD_PER_CRITIC,
-                         max(0.0, usd - minibench.AZURE_DRAFT_RESERVE_USD - minibench.AZURE_CRITIC_WORST_USD))
-        room[azure] = max(0.0, usd - critic_usd) / minibench.AZURE_USD_PER_DRAFT
-    return room
-
-
 def minibench_azure_critic_refusal(registry: providers.ProviderRegistry, model: str, tokens: int) -> str | None:
-    """MiniBench: Azure as the critic only while its day keeps AZURE_DRAFT_RESERVE_USD for drafts (step 29)."""
+    """
+    MiniBench: Azure as the critic only while its day keeps AZURE_DRAFT_RESERVE_USD for drafts (step 29), and since
+    step 36 its month and its requests of the day as well.
+    """
     if providers.provider_of(model) != "azure" or registry.azure_usd_day_cap is None:
         return None
     worst = providers.azure_cost(max(tokens, 1), providers.MODELS[model].max_output_tokens)
     if registry.azure_day_usd() + worst + minibench.AZURE_DRAFT_RESERVE_USD > registry.azure_usd_day_cap:
         return f"Azure's day is kept for drafts (${minibench.AZURE_DRAFT_RESERVE_USD:.2f} reserve)"
+    month_cap = registry.azure_usd_month_cap
+    if month_cap is not None and registry.azure_month_usd() + worst + minibench.AZURE_DRAFT_RESERVE_USD > month_cap:
+        return f"Azure's month is kept for drafts (${minibench.AZURE_DRAFT_RESERVE_USD:.2f} reserve)"
+    quota = providers.QUOTAS[providers.MODELS[model].quota]
+    requests = round(minibench.AZURE_DRAFT_RESERVE_USD / minibench.AZURE_USD_PER_DRAFT)
+    if quota.name in registry.day_caps and registry.day_used(quota) + 1 + requests > registry.day_cap(quota):
+        return f"Azure's requests are kept for drafts ({requests} reserve)"
     return None
 
 
@@ -3567,8 +3650,6 @@ def minibench_shares(registry: providers.ProviderRegistry, guards: RunGuards,
     used: dict[str, float] = {}
     left: dict[str, float] = {}
     for name, quota in providers.QUOTAS.items():
-        if quota.provider == "azure":
-            continue
         used[name] = registry.day_used(quota)
         left[name] = max(0, registry.day_cap(quota) - registry.day_used(quota))
     groq = providers.QUOTAS[GROQ_QUOTA]
@@ -3576,6 +3657,8 @@ def minibench_shares(registry: providers.ProviderRegistry, guards: RunGuards,
     left["groq-tokens"] = max(0, registry.day_token_caps.get(GROQ_QUOTA, 0) - registry.day_tokens_used(groq))
     used["azure-usd"] = round(registry.azure_day_usd(), 4)
     left["azure-usd"] = round(max(0.0, (registry.azure_usd_day_cap or 0.0) - registry.azure_day_usd()), 4)
+    used["azure-usd-month"] = round(registry.azure_month_usd(), 4)
+    left["azure-usd-month"] = round(max(0.0, (registry.azure_usd_month_cap or 0.0) - registry.azure_month_usd()), 4)
     # The month's searches: counted at the run's start plus this run's (the run cap is not the share).
     used["exa-month"] = counted.exa_month + guards.exa_searches
     left["exa-month"] = max(0, shares.exa_month - used["exa-month"])
@@ -3656,7 +3739,7 @@ async def run_minibench(
     Step 33: with target "minibench" the run also takes the FutureEval seasonal tournament's open
     questions when `tournament_project` is given (main.py passes it only while TOURNAMENT_ENABLED is
     "true" and the project checked out), all in one queue, soonest close first. A tournament question
-    goes through require_tournament_question and gets the shared shares whole (first claim, 4 drafts as
+    goes through require_tournament_question and gets the shared shares whole (first claim, 6 drafts as
     far as they go); a MiniBench question gets them less what the tournament questions still expected
     may take, and is taken only within `minibench_budget_minutes`. Target "tournament-test" runs the
     tournament path on bot-testing-area (the live check).
@@ -3696,6 +3779,10 @@ async def run_minibench(
     usage = minibench.stateless_usage([when for _, when in forecasts], start)
     counted = count_minibench_usage(guards.providers, searches, forecasts, start)
     run_caps = configure_minibench_quotas(guards, counted, searches, start, shares=shares)
+    if counted.mode == "stateless":
+        # Step 36: the ledger is lost (or new). What the month may have held beyond its forecasts goes into the new
+        # one, so later runs count it too.
+        guards.providers.ledger.add_month_usd("azure", minibench.AZURE_USD_LOST_LEDGER)
     # Step 29: is the ledger carried over from the last run (Actions cache)? known/unknown: this
     # bot's MiniBench forecasts that it has / has not counted (unknown ones: stateless count).
     log("ledger", found=guards.providers.ledger.loaded, searches_found=searches.loaded, mode=counted.mode,
@@ -3741,7 +3828,7 @@ async def run_minibench(
         if guards.max_metaculus_requests - guards.metaculus_requests < MINIBENCH_METACULUS_PER_QUESTION + len(sources):
             stats.stopped = "metaculus-request-cap"
             break
-        if guards.max_llm_calls - guards.llm_calls < LLM_CALLS_PER_QUESTION_WORST_CASE:
+        if guards.max_llm_calls - guards.llm_calls < MINIBENCH_LLM_CALLS_PER_QUESTION:
             stats.stopped = "llm-call-cap"
             break
         questions: list[minibench.OpenQuestion] = []
@@ -3810,7 +3897,12 @@ async def run_minibench(
         if pick.source == "tournament":
             bot.minibench_target = "tournament"
             bot.tournament_project = next(project for source, _, project in sources if source == "tournament")
-            bot.minibench_outlook = None  # first claim: the full draft target, as far as the shares go
+            # First claim on the shares, so only the tournament's own questions are still to come. The live check
+            # forecasts one question, whatever else is open in the testing area.
+            bot.minibench_outlook = minibench.Outlook(
+                todo=tournament_todo if tournament_on else 1, now=current, expects_more=False,
+                per_day=tournament.QUESTIONS_PER_DAY_RESERVE if tournament_on else 0.0,
+            )
             reserve = tournament.NO_RESERVE
         else:
             bot.minibench_target = minibench_listing
@@ -3818,9 +3910,9 @@ async def run_minibench(
             # Before each question: those left to forecast (open now) and, with the round's timing, those to come.
             # No known first opening (listing failed): all the round's questions not yet seen count as to come.
             first_open = min((t for t in seen.values() if t is not None), default=None) if timing_known else None
+            # So the live check (bot-testing-area, no timing) plans as on a round's first day: tight shares.
             bot.minibench_outlook = minibench.Outlook(
                 todo=minibench_todo, now=current, opened=len(seen), first_open=first_open,
-                expects_more=minibench_listing == MINIBENCH_SLUG,
             )
             reserve = tournament.share_reserve(current, tournament_todo) if tournament_on else tournament.NO_RESERVE
         if tournament_on:

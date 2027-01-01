@@ -612,7 +612,7 @@ class DraftTest(unittest.TestCase):
         self.assertIsInstance(report, BinaryReport)
         self.assertAlmostEqual(report.prediction, 0.3)
         comment = report.explanation
-        self.assertTrue(comment.startswith("# SUMMARY\nBot version: v5.2 (multi-provider ensemble + critic, weekly updates, news: Tavily + Exa + market APIs)\n"))
+        self.assertTrue(comment.startswith("# SUMMARY\nBot version: v5.3 (multi-provider ensemble + critic, own CDF tails, repeated gpt-5-mini drafts, weekly updates, news: Tavily + Exa + market APIs)\n"))
         self.assertIn("median of 5 of 5 models", comment)
         self.assertNotIn("*Critic*", comment)  # no critic configured in this bot: the plain median
         for label in ("azure/gpt-5-mini: 30.0%", "gemini/gemini-3.6-flash: 40.0%", "groq/qwen/qwen3.8-27b: 50.0%",

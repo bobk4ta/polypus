@@ -28,6 +28,7 @@ from forecasting_tools import (  # noqa: E402
 )
 from numeric_floor import (  # noqa: E402
     ExactBoundsDistribution,
+    ShapedDistribution,
     StatusQuo,
     apply_status_quo,
     exact_bounds_distribution,
@@ -245,27 +246,32 @@ class BotTest(unittest.TestCase):
         self.assertIsInstance(posted, ExactBoundsDistribution)
         cdf = posted_cdf(posted)
         self.assertLessEqual(np.diff(cdf).max(), BIN_CAP)
+        # Step 36: 90% of the models' share at the record, 10% below it.
         at, below = status_quo_share(posted, StatusQuo(RECORD, 0.65), "floor")
-        self.assertAlmostEqual(at, 0.65, delta=0.03)
-        self.assertLess(below, 0.01)
-        # The posted 10th percentile is no longer below the record's bin (v4.2: 239.14).
+        self.assertAlmostEqual(at, 0.9 * 0.65, delta=0.03)
+        self.assertAlmostEqual(below, 0.10, delta=0.01)
+        # The posted 10th percentile is still at the start of the record's bin.
         p10 = posted.get_percentiles_at_target_heights([0.1])[0].value
-        self.assertGreaterEqual(p10, 239.12)
+        self.assertAlmostEqual(p10, 239.12, delta=0.02)
         line = main.status_quo_line(self.bot._status_quos[nvda().page_url], posted)
         self.assertIn("nvidia/nemotron-3-ultra-550b-a55b 239.24 (floor), 65%", line)
-        self.assertRegex(line, r"posted 6\d\.\d% at 239\.24, 0\.\d% below it")
+        self.assertRegex(line, r"posted 5\d\.\d% at 239\.24, (9\.\d|10\.\d)% below it")
 
-    def test_without_status_quo_unchanged(self) -> None:
+    def test_without_status_quo_only_the_tails_are_ours(self) -> None:
         pairs = ((10, 241), (20, 244), (40, 248), (60, 254), (80, 262), (90, 270))
         prediction = self.forecast(main.ENSEMBLE_MODELS[0], reasoning("none", "none", *pairs), pairs)
-        self.assertIs(type(prediction), NumericDistribution)
+        self.assertIs(type(prediction), ShapedDistribution)
+        plain = NumericDistribution.from_question(percentiles(*[(p / 100, v) for p, v in pairs]), nvda())
+        self.assertEqual(prediction.declared_percentiles, plain.declared_percentiles)
         self.assertNotIn(nvda().page_url, self.bot._status_quos)
 
     def test_unusable_status_quo_falls_back(self) -> None:
         pairs = ((10, 241), (20, 244), (40, 248), (60, 254), (80, 262), (90, 270))
         with self.assertLogs(main.logger, "WARNING") as logs:
             prediction = self.forecast(main.ENSEMBLE_MODELS[0], reasoning("400", "50%", *pairs), pairs)
-        self.assertIs(type(prediction), NumericDistribution)
+        self.assertIs(type(prediction), ShapedDistribution)
+        plain = NumericDistribution.from_question(percentiles(*[(p / 100, v) for p, v in pairs]), nvda())
+        self.assertEqual(prediction.declared_percentiles, plain.declared_percentiles)
         self.assertIn("not applied", logs.output[0])
 
 

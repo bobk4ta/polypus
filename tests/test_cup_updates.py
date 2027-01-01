@@ -361,10 +361,10 @@ class UpdateCommentTest(unittest.TestCase):
     def test_version_line(self) -> None:
         self.assertEqual(
             main.BOT_VERSION,
-            "v5.2 (multi-provider ensemble + critic, weekly updates, news: Tavily + Exa + market APIs)",
+            "v5.3 (multi-provider ensemble + critic, own CDF tails, repeated gpt-5-mini drafts, weekly updates, news: Tavily + Exa + market APIs)",
         )
         # The per-question pipeline is unchanged.
-        self.assertEqual(main.PIPELINE_VERSION, "v5.1")
+        self.assertEqual(main.PIPELINE_VERSION, "v5.3")
 
 
 class JobSummaryTest(unittest.TestCase):

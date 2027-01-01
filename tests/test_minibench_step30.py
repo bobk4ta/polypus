@@ -1,8 +1,8 @@
 """
 Step 30: two small MiniBench changes before the round that starts around 2026-12-14. Offline tests for
-- the adaptive draft target: 4 drafts while every provider's share covers all the questions still to
-  forecast in its quota day (open now plus those expected to open, from the measured round timing),
-  otherwise 2, always one per provider first;
+- how the free providers' drafts follow their shares (since step 36: the target is always 4, and the shares
+  decide how many of those drafts are theirs), over the questions still to forecast in each quota day (open now
+  plus those expected to open, from the measured round timing);
 - the timing of a round (profile of the five closed rounds, quota day ends, expected openings);
 - MiniBench's Groq token share (102,500; the owner's other local use of the key is over);
 - group posts: skipped on the MiniBench path only, the Cup forecasts them as before.
@@ -95,65 +95,36 @@ class TimingTest(unittest.TestCase):
         self.assertEqual(minibench.Outlook(todo=4, now=now, expects_more=False).remaining(ZoneInfo("UTC")), 4.0)
 
 
-class DraftTargetTest(unittest.TestCase):
+class PartnerDraftsTest(unittest.TestCase):
+    """Step 36: the target is fixed; how many of the drafts come from the free providers follows their shares."""
+
     ROOM = {OR: 12, AZ: 80, GF: 10, GQ: 20}
+    PARTNERS = [m for m in MODELS if m[0] != "az"]
 
-    def target(self, remaining: dict, room: dict | None = None, models=MODELS) -> int:
-        return minibench.draft_target(models, room or self.ROOM, remaining)
+    def drafts(self, questions: float, room: dict | None = None, one_each: bool = True) -> int:
+        return minibench.partner_drafts(self.PARTNERS, room or self.ROOM, dict.fromkeys((OR, GF, GQ), questions), one_each)
 
-    def test_four_while_every_share_covers_every_question_left(self) -> None:
-        self.assertEqual(self.target({OR: 10, AZ: 10, GF: 10, GQ: 10}), 4)
-        self.assertEqual(self.target({OR: 1, AZ: 1, GF: 1, GQ: 1}), 4)
+    def test_one_of_each_while_every_share_covers_every_question_left(self) -> None:
+        self.assertEqual(self.drafts(1), 3)
+        self.assertEqual(self.drafts(10), 3)
 
-    def test_two_when_one_provider_cannot_cover_them(self) -> None:
-        self.assertEqual(self.target({OR: 13, AZ: 13, GF: 13, GQ: 13}), 2)  # OpenRouter 12 < 13
-        self.assertEqual(self.target({OR: 12, AZ: 12, GF: 12.5, GQ: 12}), 2)  # Gemini 10 < 12.5
-        self.assertEqual(self.target({OR: 9, AZ: 90, GF: 9, GQ: 9}), 2)  # Azure 80 < 90
-
-    def test_exactly_enough_is_enough(self) -> None:
-        self.assertEqual(self.target({OR: 12, AZ: 80, GF: 10, GQ: 20}), 4)
-        self.assertEqual(self.target({OR: 12.5, AZ: 80, GF: 10, GQ: 20}), 2)
+    def test_fewer_as_the_shares_get_tight(self) -> None:
+        self.assertEqual(self.drafts(11), 2)  # Gemini's 10 no longer cover 11 questions
+        self.assertEqual(self.drafts(21), 2)  # 42 drafts for 21 questions
+        self.assertEqual(self.drafts(22), 1)
+        self.assertEqual(self.drafts(60), 0)  # plan_question still asks one while any is left
 
     def test_a_provider_with_no_room_does_not_hold_the_others_back(self) -> None:
-        # Gemini is used up: the plan at 4 is OpenRouter, Azure, Groq and a second OpenRouter model, and those
-        # shares are what has to cover the questions left (OpenRouter twice a question).
-        room = {**self.ROOM, GF: 0}
-        self.assertEqual(self.target({OR: 5, AZ: 5, GF: 5, GQ: 5}, room), 4)
-        self.assertEqual(self.target({OR: 7, AZ: 7, GF: 7, GQ: 7}, room), 2)  # 2 x 7 > 12
+        self.assertEqual(self.drafts(5, {**self.ROOM, GF: 0}), 2)
 
-    def test_the_second_model_of_a_provider_counts_twice_against_its_share(self) -> None:
-        models = [("or1", "openrouter", OR), ("or2", "openrouter", OR), ("az", "azure", AZ)]
-        # only two providers: OpenRouter gives two drafts a question, so 12 covers only 6 questions
-        self.assertEqual(minibench.draft_target(models, {OR: 12, AZ: 80}, {OR: 6, AZ: 6}), 4)
-        self.assertEqual(minibench.draft_target(models, {OR: 12, AZ: 80}, {OR: 7, AZ: 7}), 2)
-
-    def test_nothing_to_choose_when_no_model_has_room(self) -> None:
-        self.assertEqual(minibench.draft_target(MODELS, {}, {}), 4)
-
-    def test_the_two_draft_plan_is_one_per_provider_most_room_first(self) -> None:
-        room = self.ROOM
-        self.assertEqual(minibench.plan_drafts(MODELS, room, target=2), ["or1", "az"] if room[OR] > room[GQ] else ["az", "gq"])
-        # Azure and the provider with the next most room; never two models of one provider while another has room
-        plan = minibench.plan_drafts(MODELS, {OR: 12, AZ: 80, GF: 10, GQ: 20}, target=minibench.DRAFT_TARGET_LOW)
-        self.assertEqual(plan, ["az", "gq"])
-        self.assertEqual(len({dict((m, p) for m, p, _ in MODELS)[model] for model in plan}), 2)
-
-    def test_two_providers_on_as_many_questions_as_possible(self) -> None:
-        # The plan's own choice, repeated over a day: Azure's big share pairs with each of the others in turn.
-        room = {OR: 12.0, AZ: 80.0, GF: 10.0, GQ: 20.0}
-        pairs = 0
-        for _ in range(60):
-            plan = minibench.plan_drafts(MODELS, room, target=2)
-            quotas = [q for m, _, q in MODELS if m in plan]
-            if len(plan) < 2 or len(set(q for q in quotas)) < 2:
-                break
-            for q in quotas:
-                room[q] -= 1
-            pairs += 1
-        self.assertEqual(pairs, 12 + 10 + 20)  # every draft of the three smaller shares is paired with Azure's
+    def test_second_models_count_only_when_asked_for(self) -> None:
+        self.assertEqual(self.drafts(1, one_each=False), 4)
+        self.assertEqual(self.drafts(6, one_each=False), 4)  # OpenRouter's 12 cover two drafts for 6
+        self.assertEqual(self.drafts(12, one_each=False), 2)
 
     def test_constants(self) -> None:
-        self.assertEqual((minibench.DRAFT_TARGET, minibench.DRAFT_TARGET_LOW), (4, 2))
+        self.assertEqual((minibench.DRAFT_TARGET, minibench.TOURNAMENT_DRAFT_TARGET), (4, 6))
+        self.assertEqual(minibench.REPEAT_DRAFTS, 3)
 
 
 class RoomTest(unittest.TestCase):
@@ -176,39 +147,12 @@ class RoomTest(unittest.TestCase):
         registry = guards.providers
         per_run = main.minibench_room(registry)
         day = main.minibench_room(registry, per_run=False)
-        self.assertAlmostEqual(per_run[AZ], 0.15 / minibench.AZURE_USD_PER_DRAFT)  # the run's $0.15
-        self.assertAlmostEqual(day[AZ], 0.50 / minibench.AZURE_USD_PER_DRAFT)  # the day's $0.50
+        self.assertAlmostEqual(per_run[AZ], 1 + (0.75 - 0.038) / minibench.AZURE_USD_PER_DRAFT)  # the run's $0.75
+        self.assertAlmostEqual(day[AZ], 1 + (2.00 - 0.038) / minibench.AZURE_USD_PER_DRAFT)  # the day's $2.00
         self.assertEqual(day[GF], 10.0)
         registry.per_run[GF] = 2  # a run cap of 2 limits this run's plan, not the day's room
         self.assertEqual(main.minibench_room(registry)[GF], 2.0)
         self.assertEqual(main.minibench_room(registry, per_run=False)[GF], 10.0)
-
-    def test_the_target_looks_at_the_day_not_at_one_runs_caps(self) -> None:
-        _, guards = s29.build_bot(s29.FakeProviders(), forecasts=[])
-        registry = guards.providers
-        registry.per_run[GF] = 1  # this run may ask Gemini once more, the day's share still has 10
-        outlook = minibench.Outlook(todo=5, now=NOW, expects_more=False)
-        self.assertEqual(main.minibench_day_room(registry, outlook)[GF], 10.0)
-        self.assertEqual(main.minibench_room(registry)[GF], 1.0)
-        self.assertAlmostEqual(main.minibench_day_room(registry, outlook)[AZ], main.minibench_day_room(
-            registry, minibench.Outlook(todo=5, now=NOW, expects_more=False))[AZ])
-        registry.azure_usd = 0.14  # the run's $0.15 is nearly spent; the day's $0.50 is not
-        self.assertLess(main.minibench_room(registry)[AZ], 2)
-        self.assertGreater(main.minibench_day_room(registry, outlook)[AZ], 50)
-
-    def test_azure_day_room_keeps_what_the_critic_will_take(self) -> None:
-        _, guards = s29.build_bot(s29.FakeProviders(), forecasts=[])
-        registry = guards.providers
-        outlook = minibench.Outlook(todo=40, now=NOW, expects_more=False)  # 40 forecasts left, no more to come
-        room = main.minibench_day_room(registry, outlook)
-        # Gemini 3.8 Flash's share (9) covers 9 critics; 31 more at $0.0065 come out of Azure's $0.50.
-        critic = 31 * minibench.AZURE_USD_PER_CRITIC
-        self.assertAlmostEqual(room[AZ], (0.50 - critic) / minibench.AZURE_USD_PER_DRAFT)
-        # ... but never more than the critic may take: it stops while the draft reserve and its worst case are free
-        busy = minibench.Outlook(todo=500, now=NOW, expects_more=False)
-        room = main.minibench_day_room(registry, busy)
-        self.assertAlmostEqual(
-            room[AZ], (minibench.AZURE_DRAFT_RESERVE_USD + minibench.AZURE_CRITIC_WORST_USD) / minibench.AZURE_USD_PER_DRAFT)
 
 
 class BotTargetTest(unittest.TestCase):
@@ -224,30 +168,28 @@ class BotTargetTest(unittest.TestCase):
         question = s29.mb_question()
         return bot, bot._draft_models_for(question), question
 
-    def test_without_an_outlook_the_target_is_the_maximum(self) -> None:
-        bot, planned, question = self.plan(None, forecasts=[])
-        self.assertEqual(len(planned), 3)  # three providers configured here
-        self.assertEqual(bot.draft_targets[question.page_url], minibench.DRAFT_TARGET)
+    def providers_of(self, planned) -> dict[str, int]:
+        return main.provider_counts(planned)
 
-    def test_a_busy_day_gets_two_drafts_from_two_providers(self) -> None:
-        # 30 questions open now: Gemini's share (10) and Groq's (20) cannot give each of them a draft.
+    def test_a_busy_day_gets_one_partner_and_three_gpt_5_mini(self) -> None:
+        # 30 questions open now: Gemini's share (10) and Groq's (20) give each of them one draft.
         bot, planned, question = self.plan(minibench.Outlook(todo=30, now=NOW, expects_more=False), forecasts=[])
-        self.assertEqual(bot.draft_targets[question.page_url], 2)
-        self.assertEqual(len(planned), 2)
-        self.assertEqual(len({providers.provider_of(main.registry_name(m)) for m in planned}), 2)
+        self.assertEqual(bot.draft_targets[question.page_url], 4)
+        self.assertEqual(self.providers_of(planned), {"azure": 3, "groq": 1})
 
     def test_a_quiet_day_gets_every_provider(self) -> None:
         bot, planned, question = self.plan(minibench.Outlook(todo=3, now=NOW, expects_more=False), forecasts=[])
         self.assertEqual(bot.draft_targets[question.page_url], 4)
-        self.assertEqual(len(planned), 3)
+        self.assertEqual(self.providers_of(planned), {"azure": 2, "gemini": 1, "groq": 1})
 
-    def test_the_target_follows_what_is_left_of_the_share(self) -> None:
-        # Nine Gemini calls used: one left for 3 questions -> 2 drafts; after the day's boundary it is fresh again.
-        ledger = s29.ledger_with({GF: 9})
-        bot, planned, question = self.plan(minibench.Outlook(todo=3, now=NOW, expects_more=False), ledger=ledger, forecasts=[])
-        self.assertEqual(bot.draft_targets[question.page_url], 2)
-        bot, planned, question = self.plan(minibench.Outlook(todo=1, now=NOW, expects_more=False), ledger=s29.ledger_with({GF: 9}), forecasts=[])
-        self.assertEqual(bot.draft_targets[question.page_url], 4)
+    def test_the_partners_follow_what_is_left_of_the_shares_not_of_the_run(self) -> None:
+        # Nine Gemini calls used: one left for 3 questions. Groq alone covers them.
+        outlook = minibench.Outlook(todo=3, now=NOW, expects_more=False)
+        _, planned, _ = self.plan(outlook, ledger=s29.ledger_with({GF: 9}), forecasts=[])
+        self.assertEqual(self.providers_of(planned), {"azure": 3, "groq": 1})
+        _, planned, _ = self.plan(minibench.Outlook(todo=1, now=NOW, expects_more=False), ledger=s29.ledger_with({GF: 9}),
+                                  forecasts=[])
+        self.assertEqual(self.providers_of(planned), {"azure": 2, "gemini": 1, "groq": 1})
 
     def test_the_cup_is_untouched(self) -> None:
         bot, _, _ = self.plan(minibench.Outlook(todo=30, now=NOW, expects_more=False), forecasts=[])
@@ -279,36 +221,35 @@ class WholeRunTest(unittest.TestCase):
     def done_lines(self, log) -> list[str]:
         return [line for line in log.lines if " question-done " in line]
 
-    def test_the_first_day_of_a_round_gets_two_drafts(self) -> None:
+    def test_the_first_day_of_a_round_gets_four_drafts_one_of_them_a_partners(self) -> None:
         posts = [s29.listing_post(46900 + i) for i in range(4)]  # opened 20 minutes ago: the round has just begun
         stats, log, _, _ = self.run_round(posts, [], round_total=60)
         done = self.done_lines(log)
         self.assertEqual(len(done), 4)
-        self.assertIn("target=2", done[0])
-        self.assertIn("drafts=2 target=2 by_provider=azure:1,groq:1", done[0])  # Azure and Groq have the most room
-        self.assertEqual(stats.draft_targets, {2: 4})
-        self.assertIn("Draft target chosen (target:forecasts): 2:4", stats.markdown())
+        self.assertIn("drafts=4 target=4 by_provider=azure:3,groq:1", done[0])
+        self.assertEqual(stats.draft_targets, {4: 4})
+        self.assertIn("Draft target chosen (target:forecasts): 4:4", stats.markdown())
         start = next(line for line in log.lines if " question-start " in line)
         self.assertRegex(start, r"question-start post=\d+ closes=\S+ todo=4 opened=4")
         timing = next(line for line in log.lines if " round-timing " in line)
         self.assertRegex(timing, r"round-timing ok=true opened=4 first_open=2026-12-01T16:29:00Z")
 
-    def test_late_in_a_round_when_the_shares_cover_what_is_left_it_is_four(self) -> None:
+    def test_late_in_a_round_the_partners_give_one_each(self) -> None:
         posts = [self.old_post()] + [s29.listing_post(46900 + i) for i in range(3)]
         stats, log, _, _ = self.run_round(posts, [], round_total=4)  # the whole round: 4 questions, 3 still to forecast
         done = self.done_lines(log)
         self.assertEqual(len(done), 3)
         for line in done:
-            self.assertIn("target=4", line)
-            self.assertIn("drafts=3", line)  # Azure, Gemini and Groq (OpenRouter is not configured here)
+            self.assertIn("drafts=4 target=4 by_provider=azure:2,gemini:1,groq:1", line)  # OpenRouter is not configured here
         self.assertEqual(stats.draft_targets, {4: 3})
 
-    def test_the_target_drops_to_two_for_the_questions_still_to_come(self) -> None:
+    def test_questions_still_to_come_keep_the_partners_at_one(self) -> None:
         # Same three open questions, but the round has 60 and has opened 4: many more are expected today.
         posts = [self.old_post()] + [s29.listing_post(46900 + i) for i in range(3)]
         stats, log, _, _ = self.run_round(posts, [], round_total=60)
         # three days in, the profile says everything is open: 60 x ~1.0 - 4 opened, capped by what is left (56)
-        self.assertEqual(stats.draft_targets, {2: 3})
+        self.assertEqual(stats.draft_targets, {4: 3})
+        self.assertEqual(stats.drafts_by_provider["azure"], 9)
 
     def test_a_round_that_cannot_be_read_is_planned_for_the_worst(self) -> None:
         self.helper.round_error = requests_error()
@@ -316,7 +257,8 @@ class WholeRunTest(unittest.TestCase):
         stats, log, _, _ = self.run_round(posts, [], round_total=60)
         timing = next(line for line in log.lines if " round-timing " in line)
         self.assertIn("round-timing ok=false error=HTTPError", timing)
-        self.assertEqual(stats.draft_targets, {2: 2})  # the whole round to come: two drafts, never fewer forecasts
+        self.assertEqual(stats.drafts_by_provider["azure"], 6)  # the whole round to come: one partner a question
+        self.assertEqual(stats.draft_targets, {4: 2})
         self.assertEqual(stats.failed, {})
         self.assertEqual(len(stats.forecast_now), 2)
 
@@ -353,9 +295,9 @@ class SharesTest(unittest.TestCase):
     def test_the_other_shares_and_the_cup_are_as_before(self) -> None:
         self.assertEqual(minibench.SHARES["openrouter"], 12)
         self.assertEqual(minibench.SHARES["gemini-3.6-flash"], 10)
-        self.assertEqual((minibench.AZURE_USD_PER_RUN, minibench.AZURE_USD_PER_DAY), (0.15, 0.50))
+        self.assertEqual((minibench.AZURE_USD_PER_RUN, minibench.AZURE_USD_PER_DAY), (0.75, 2.00))  # step 36
         self.assertEqual(minibench.EXA_SEARCHES_PER_MONTH, 2_250)
-        self.assertEqual(main.PIPELINE_VERSION, "v5.1")
+        self.assertEqual(main.PIPELINE_VERSION, "v5.3")
 
 
 class GroupPostsTest(unittest.TestCase):

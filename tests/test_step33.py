@@ -507,7 +507,8 @@ class CombinedRunTest(unittest.TestCase):
     def test_the_tournament_gets_the_full_target_and_minibench_leaves_its_reserve(self) -> None:
         stats, log, bot, guards = self.run_both([listing(46904, s29.MB_PROJECT, 150)], [listing(60004, SPRING, 50)])
         done = {line.split(" post=")[1].split(" ")[0]: line for line in log.lines if " question-done " in line}
-        self.assertIn("target=4", done["60004"])
+        self.assertIn("target=6", done["60004"])  # step 36
+        self.assertIn("target=4", done["46904"])
         # After the run the caps are the shared shares again (the last MiniBench question had them less the reserve).
         self.assertEqual(guards.providers.day_caps["gemini-3.6-flash"], tournament.SHARED.requests["gemini-3.6-flash"])
         self.assertEqual(guards.providers.day_token_caps[main.GROQ_QUOTA], tournament.SHARED.groq_tokens)

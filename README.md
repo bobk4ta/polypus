@@ -42,13 +42,15 @@ For each question:
    A model whose key is missing, or that is rate-limited or capped, is left out; a question needs at
    least 3 drafts from at least 2 providers, otherwise it is skipped and retried on a later run.
    Answers are parsed with regular expressions first and a parser model only as a fallback.
+   On MiniBench and the seasonal tournament a question aims at 4 and 6 drafts: the free providers give
+   what their daily shares allow, and up to three separate gpt-5-mini requests fill the rest.
 4. **Critic.** One more model (Gemini 3.8 Flash, falling back to gpt-5-mini) reviews every draft
    blind (numbered, no model names) against the research and the resolution criteria. It gives each
    draft *keep*, *down-weight* or *discard* with an error type (none, factual, criteria) and writes its
    own forecast. Drafts flagged with a factual or criteria error can be revised once by their own model
    (at most two revisions per question). Safeguards: verdicts count only if every draft got one; a
    critic that discards more than half of the drafts (or leaves fewer than two) has its discards counted
-   as down-weights; one model never gets two votes.
+   as down-weights; a model that also wrote a draft gets no extra vote as the critic.
 5. **Aggregation.** A weighted median (keep = 1 vote, down-weight = ½, discard = 0, the critic's own
    forecast = 1). Binary forecasts are clamped to 2–98%.
 6. **Post.** The forecast and a private comment with the reasoning, the research sources and the
@@ -58,8 +60,11 @@ For each question:
 
 - **Status-quo floor** (`numeric_floor.py`): for questions whose answer stays at a known value unless
   something happens (a record, a count that can only grow), each model states the status-quo value and
-  the chance nothing changes. That share is put on the value itself and none on the impossible side,
-  within Metaculus's CDF limits, instead of being smeared out by percentile interpolation.
+  the chance nothing changes. That share is put on the value itself, within Metaculus's CDF limits,
+  instead of being smeared out by percentile interpolation; the side the models call impossible keeps
+  10% of the forecast, next to the value.
+- **Tails**: beyond a model's 10th and 90th percentile the probability halves over a distance taken
+  from its own percentiles, instead of being spread evenly up to the question's bounds.
 - **Touch rule** for prices: the chance of reaching a level is estimated from the distance in
   volatility units (z = |ln(level / current)| / (annual volatility × √(trading days / 252)),
   probability ≈ 2(1 − Φ(z))), not guessed.
@@ -71,7 +76,7 @@ For each question:
 - `providers.py` is an allowlist: only the listed models and hosts can be called, chat completions
   only, never tools, web grounding or paid endpoints. Each provider has per-run caps, per-day caps
   (a small ledger file, carried between GitHub runs in the Actions cache) and pacing; the Azure model
-  has a dollar cap per run, checked against each call's worst case before it is sent.
+  has dollar caps per run, day and month, checked against each call's worst case before it is sent.
 - A failing model is switched off for the run, not retried in a loop; a billing or payment message
   puts a hold on that provider.
 - Metaculus requests are spaced at least 3 s apart, capped per run, and a 429 stops the run.

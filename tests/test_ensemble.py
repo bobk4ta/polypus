@@ -136,7 +136,7 @@ class EnsembleRuleTest(unittest.TestCase):
         publish.assert_awaited_once()
         comment = report.explanation
         self.assertTrue(comment.startswith(f"# SUMMARY\nBot version: {main.BOT_VERSION}\n"))
-        self.assertIn("Bot version: v5.2 (multi-provider ensemble + critic, weekly updates, news: Tavily + Exa + market APIs)", comment)
+        self.assertIn("Bot version: v5.3 (multi-provider ensemble + critic, own CDF tails, repeated gpt-5-mini drafts, weekly updates, news: Tavily + Exa + market APIs)", comment)
         # forecasting-tools still finds its SUMMARY / RESEARCH / FORECASTS sections.
         self.assertIn("Posted median", report.summary)
         report.research

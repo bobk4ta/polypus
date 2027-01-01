@@ -656,7 +656,8 @@ class QuotaTest(unittest.TestCase):
         reserve_exa = 0
         self.assertLessEqual(31 * (caps["MAX_EXA_SEARCHES_PER_RUN"] + reserve_exa) + minibench.EXA_SEARCHES_PER_MONTH, 2500)
         self.assertLessEqual(minibench.TAVILY_SEARCHES_PER_MONTH + 31 * (caps["MAX_TAVILY_SEARCHES_PER_RUN"] + 8) + 20, 1000)
-        self.assertEqual((minibench.AZURE_USD_PER_RUN, minibench.AZURE_USD_PER_DAY), (0.15, 0.50))
+        self.assertEqual((minibench.AZURE_USD_PER_RUN, minibench.AZURE_USD_PER_DAY, minibench.AZURE_USD_PER_MONTH),
+                         (0.75, 2.00, 12.00))
 
     def test_quota_days(self) -> None:
         self.assertEqual(str(minibench.QUOTA_ZONES["gemini-3.6-flash"]), "America/Los_Angeles")
@@ -679,7 +680,7 @@ class QuotaTest(unittest.TestCase):
         self.assertEqual(usage.requests["openrouter"], 6)
         self.assertEqual(usage.exa_today, 4)
         self.assertEqual(usage.tavily_month, 3 * 3 if times[2].month == 12 else 6)
-        self.assertAlmostEqual(usage.azure_usd, 0.016)
+        self.assertAlmostEqual(usage.azure_usd, 2 * minibench.AZURE_USD_PER_FORECAST)
 
     def test_registry_shares_floors_and_azure_day_cap(self) -> None:
         registry = providers.ProviderRegistry(env={"GEMINI_API_KEY": "k"}, day_caps={"gemini-3.6-flash": 10},
@@ -928,7 +929,7 @@ class CupUnchangedByStep26Test(unittest.TestCase):
         ledger = providers.ProviderLedger(None)
         ledger.add_usd("azure", 0.01)
         self.assertNotIn("usd_days", ledger.data)
-        self.assertEqual(main.PIPELINE_VERSION, "v5.1")
+        self.assertEqual(main.PIPELINE_VERSION, "v5.3")
         self.assertEqual(main.UPDATE_MIN_AGE_DAYS, 7)
         self.assertEqual(main.MIN_DRAFTS, 3)
 

@@ -49,8 +49,8 @@ KEYS = {
 WORKFLOW_CAPS = {  # run_bot_on_minibench.yaml
     "MAX_OPENROUTER_CALLS_PER_RUN": "12", "MAX_GEMINI_FLASH_CALLS_PER_RUN": "10",
     "MAX_GEMINI_LITE_CALLS_PER_RUN": "175", "MAX_GEMINI_LITE_FALLBACK_CALLS_PER_RUN": "240",
-    "MAX_GEMINI_CRITIC_CALLS_PER_RUN": "9", "MAX_GROQ_CALLS_PER_RUN": "20", "MAX_AZURE_CALLS_PER_RUN": "60",
-    "AZURE_MAX_USD_PER_RUN": "0.15",
+    "MAX_GEMINI_CRITIC_CALLS_PER_RUN": "9", "MAX_GROQ_CALLS_PER_RUN": "20", "MAX_AZURE_CALLS_PER_RUN": "150",
+    "AZURE_MAX_USD_PER_RUN": "0.75",
 }
 GROQ = providers.QUOTAS["groq-qwen3.8-27b"]
 
@@ -186,9 +186,10 @@ class OneDraftIsEnoughTest(unittest.TestCase):
         self.addCleanup(env.stop)
         self.fake = FakeProviders()
 
-    def test_the_quota_state_of_2026_12_01_now_posts_with_one_draft(self) -> None:
+    def test_the_quota_state_of_2026_12_01_now_posts_with_azure_alone(self) -> None:
         # Six forecasts in the UTC day (OpenRouter 18 of 12 counted), Exa's month used up, and Gemini 3.6
-        # Flash and Groq answering 503: only Azure drafts. forecasting-tools used to raise ValueError here.
+        # Flash and Groq answering 503: only Azure drafts, three times (step 36; it was once, and forecasting-tools
+        # raised ValueError).
         searches = minibench.SearchLedger(None)
         searches.exa_months = {"2026-12": minibench.EXA_SEARCHES_PER_MONTH}
         bot, guards = build_bot(self.fake, ledger=ledger_with(), forecasts=forecast_times(6), searches=searches)
@@ -197,8 +198,8 @@ class OneDraftIsEnoughTest(unittest.TestCase):
         self.assertIn("per-day cap", guards.providers.unavailable_reason(main.registry_name(main.ENSEMBLE_MODELS[0])))
         report = run_forecast(bot, mb_question())
         self.assertNotIsInstance(report, BaseException, msg=main._error_type(report) if isinstance(report, BaseException) else "")
-        self.assertEqual(bot.draft_counts[mb_question().page_url], 1)
-        self.assertEqual(bot.draft_providers[mb_question().page_url], {"azure": 1})
+        self.assertEqual(bot.draft_counts[mb_question().page_url], 3)
+        self.assertEqual(bot.draft_providers[mb_question().page_url], {"azure": 3})
         self.assertEqual(bot.draft_failures[mb_question().page_url], {"gemini": 1, "groq": 1})
         self.assertNotIn("api.exa.ai", self.fake.calls)  # the used-up source is left out, not failed
         self.assertEqual(self.fake.calls["api.tavily.com"], 3)
@@ -208,7 +209,8 @@ class OneDraftIsEnoughTest(unittest.TestCase):
         bot, _ = build_bot(self.fake, ledger=ledger_with(), forecasts=forecast_times(6))
         self.fake.fail = {"gemini-3.6-flash", "qwen/qwen3.8-27b"}
         original = main.ForecastBot._handle_errors_in__run_individual_question
-        with mock.patch.object(main.polypus, "_handle_errors_in__run_individual_question", original):
+        with mock.patch.object(main.polypus, "_handle_errors_in__run_individual_question", original), \
+                mock.patch.object(minibench, "REPEAT_DRAFTS", 1):  # one draft, as it was before step 36
             report = run_forecast(bot, mb_question())
         self.assertIsInstance(report, BaseException)  # wrapped by forecasting-tools; the log reads the innermost
         self.assertEqual(main._error_type(report), "ValueError")
@@ -352,16 +354,17 @@ class WholeRunTest(unittest.TestCase):
         done = [line for line in log.lines if " question-done " in line]
         self.assertEqual(len(done), 2)
         # The first asks Gemini and Groq too (both 503, then off for the run); the second only Azure.
-        self.assertIn("drafts=1 target=4 by_provider=azure:1 failed_by_provider=gemini:1,groq:1", done[0])
-        self.assertIn("drafts=1 target=4 by_provider=azure:1 failed_by_provider=- ", done[1])
-        self.assertEqual(stats.drafts_by_provider, {"azure": 2})
-        self.assertIn("Drafts by provider (all forecasts): azure:2", stats.markdown())
+        self.assertIn("drafts=3 target=4 by_provider=azure:3 failed_by_provider=gemini:1,groq:1", done[0])
+        self.assertIn("drafts=3 target=4 by_provider=azure:3 failed_by_provider=- ", done[1])
+        self.assertEqual(stats.drafts_by_provider, {"azure": 6})
+        self.assertIn("Drafts by provider (all forecasts): azure:6", stats.markdown())
         start = next(line for line in log.lines if " shares-start " in line)
         end = next(line for line in log.lines if " shares-end " in line)
         for line in (start, end):
-            self.assertRegex(line, r"used=azure-usd:[\d.]+,exa-month:\d+,gemini-3\.1-flash-lite:\d+")
+            self.assertRegex(line, r"used=azure-gpt-5-mini:\d+,azure-usd:[\d.]+,azure-usd-month:[\d.]+,exa-month:\d+,"
+                                   r"gemini-3\.1-flash-lite:\d+")
             self.assertIn("groq-tokens:", line)
-            self.assertIn("left=azure-usd:", line)
+            self.assertIn("left=azure-gpt-5-mini:", line)
             self.assertIn("openrouter:0", line.split(" left=")[1])  # 18 of 12: none left
         # The six forecasts the ledger does not know: 2 Exa and 3 Tavily searches each (the run cap is not the share).
         self.assertIn("exa-month:12,", start)
@@ -387,7 +390,7 @@ class WholeRunTest(unittest.TestCase):
 
     def test_no_draft_model_left_postpones_the_rest(self) -> None:
         ledger = ledger_with()
-        ledger.add_usd("azure", 0.50)  # Azure's day used up
+        ledger.add_usd("azure", minibench.AZURE_USD_PER_DAY)  # Azure's day used up
         ledger.add_tokens(GROQ, minibench.GROQ_TOKENS_PER_DAY)
         for _ in range(10):
             ledger.add_call(providers.QUOTAS["gemini-3.6-flash"])
@@ -401,7 +404,8 @@ class WholeRunTest(unittest.TestCase):
         stats, log, bot, _ = self.run_round([listing_post(46898)], [], openrouter_off=True)
         done = [line for line in log.lines if " question-done " in line]
         self.assertEqual(len(done), 1, msg=[line.split(" ", 2)[1] for line in log.lines])
-        self.assertIn("drafts=3 target=4 by_provider=azure:1,gemini:1,groq:1 failed_by_provider=- ", done[0])
+        # Two partners (OpenRouter is out here), and gpt-5-mini fills up to the target (step 36).
+        self.assertIn("drafts=4 target=4 by_provider=azure:2,gemini:1,groq:1 failed_by_provider=- ", done[0])
         self.assertEqual(self.fake.calls.get("gemini-3.6-flash"), 1)
         self.assertEqual(self.fake.calls.get("qwen/qwen3.8-27b"), 1)
         self.assertEqual(self.fake.calls.get("api.exa.ai"), 2)  # Exa's monthly share has room
@@ -433,7 +437,7 @@ class CountingTest(unittest.TestCase):
         self.assertEqual(counted.requests["openrouter"], 3 + 3)  # one unknown forecast: 3 OpenRouter calls
         self.assertEqual(counted.requests["gemini-3.6-flash"], 2 + 1)
         self.assertEqual(counted.groq_tokens, 9000 + 7500)
-        self.assertAlmostEqual(counted.azure_usd, 0.028)
+        self.assertAlmostEqual(counted.azure_usd, 0.02 + minibench.AZURE_USD_PER_FORECAST)
         self.assertEqual((counted.exa_month, counted.tavily_month), (5 + 2, 7 + 3))
 
     def test_every_forecast_known_means_the_ledger_alone(self) -> None:
@@ -445,10 +449,10 @@ class CountingTest(unittest.TestCase):
 
     def test_no_record_of_forecasts_falls_back_to_the_larger_of_both(self) -> None:
         counted = minibench.count_usage(forecast_times(6), NOW, known_posts=None, ledger_requests={"openrouter": 6},
-                                        ledger_groq_tokens=0, ledger_azure_usd=0.10, ledger_exa_month=1, ledger_tavily_month=40)
+                                        ledger_groq_tokens=0, ledger_azure_usd=0.40, ledger_exa_month=1, ledger_tavily_month=40)
         self.assertEqual(counted.mode, "stateless")
         self.assertEqual(counted.requests["openrouter"], 18)
-        self.assertAlmostEqual(counted.azure_usd, 0.10)
+        self.assertAlmostEqual(counted.azure_usd, 0.40)
         self.assertEqual((counted.exa_month, counted.tavily_month), (12, 40))
 
     def test_a_missing_search_ledger_counts_every_forecasts_searches(self) -> None:
@@ -586,7 +590,7 @@ class SharesTest(unittest.TestCase):
         bot, guards = build_bot(FakeProviders())
         question = mb_question()
         planned = bot._draft_models_for(question)
-        self.assertLessEqual(len(planned), minibench.DRAFT_TARGET)
+        self.assertEqual(len(planned), minibench.DRAFT_TARGET)
         self.assertEqual(len({providers.provider_of(main.registry_name(m)) for m in planned}), len(planned))
         bot.minibench_target = None
         self.assertEqual(bot._draft_models_for(question), bot.ensemble_models)
@@ -599,12 +603,13 @@ class SharesTest(unittest.TestCase):
         self.assertEqual(room["gemini-3.6-flash"], 10)
         # Step 30: 102,500 tokens, a draft counted at 5,000 once its worst case (7,500) fits: 1 + 95,000 // 5,000.
         self.assertEqual(room["groq-qwen3.8-27b"], 20)
-        self.assertAlmostEqual(room["azure-gpt-5-mini"], 0.15 / minibench.AZURE_USD_PER_DRAFT)  # the run's $0.15 binds
+        # The run's $0.75 binds: one draft at its worst case, the rest at what a draft costs (step 36).
+        self.assertAlmostEqual(room["azure-gpt-5-mini"], 1 + (0.75 - 0.038) / minibench.AZURE_USD_PER_DRAFT)
 
     def test_azure_critic_only_with_the_draft_reserve_left(self) -> None:
-        registry = providers.ProviderRegistry(env=KEYS, azure_usd_day_cap=0.50, azure_usd_day_floor=0.30)
+        registry = providers.ProviderRegistry(env=KEYS, azure_usd_day_cap=2.00, azure_usd_day_floor=1.50)
         self.assertIsNone(main.minibench_azure_critic_refusal(registry, providers.AZURE_GPT5_MINI, 5_000))
-        registry.azure_usd_day_floor = 0.38
+        registry.azure_usd_day_floor = 1.58
         self.assertIn("kept for drafts", main.minibench_azure_critic_refusal(registry, providers.AZURE_GPT5_MINI, 5_000))
         self.assertIsNone(main.minibench_azure_critic_refusal(registry, providers.GEMINI_CRITIC, 5_000))
         cup = providers.ProviderRegistry(env=KEYS)  # no day cap: the Cup's critic is unchanged
@@ -614,7 +619,8 @@ class SharesTest(unittest.TestCase):
         flow = yaml.safe_load((REPO_ROOT / ".github" / "workflows" / "run_bot_on_minibench.yaml").read_text())
         env = next(step["env"] for step in flow["jobs"]["minibench_job"]["steps"] if step.get("name") == "Run MiniBench")
         self.assertEqual((env["MAX_EXA_SEARCHES_PER_RUN"], env["MAX_GROQ_CALLS_PER_RUN"]), ("30", "20"))
-        self.assertEqual(env["AZURE_MAX_USD_PER_RUN"], "0.15")
+        self.assertEqual((env["AZURE_MAX_USD_PER_RUN"], env["MAX_AZURE_CALLS_PER_RUN"]), ("0.75", "150"))  # step 36
+        self.assertEqual(env["MAX_LLM_CALLS_PER_RUN"], "400")
         self.assertEqual(env["MAX_OPENROUTER_CALLS_PER_RUN"], "12")
         self.assertEqual(env["MAX_GEMINI_FLASH_CALLS_PER_RUN"], "10")
         self.assertNotIn("OPENROUTER", " ".join(k for k in env if k.startswith("ALLOW")))
@@ -633,7 +639,7 @@ class CupUnchangedByStep29Test(unittest.TestCase):
                          [providers.GEMINI_LITE, providers.GEMINI_LITE_FALLBACK])
         self.assertEqual(main.CRITIC_MODELS, [providers.GEMINI_CRITIC, providers.AZURE_GPT5_MINI])
         self.assertEqual((main.MIN_DRAFTS, main.MIN_DRAFT_PROVIDERS), (3, 2))
-        self.assertEqual(main.PIPELINE_VERSION, "v5.1")
+        self.assertEqual(main.PIPELINE_VERSION, "v5.3")
 
     def test_cup_bot_asks_every_draft_model_and_keeps_three_from_two(self) -> None:
         bot = main.polypus(publish_reports_to_metaculus=False, llms={

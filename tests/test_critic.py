@@ -321,7 +321,7 @@ class CritiqueTest(CritiqueTestCase):
         self.assertEqual(list(self.revision_research), [GEMINI_FLASH])  # only the flagged draft; Azure's has no error
         comment = report.explanation
         for part in (
-            "Bot version: v5.2 (multi-provider ensemble + critic, weekly updates, news: Tavily + Exa + market APIs)",
+            "Bot version: v5.3 (multi-provider ensemble + critic, own CDF tails, repeated gpt-5-mini drafts, weekly updates, news: Tavily + Exa + market APIs)",
             "*Ensemble*: 6 of 6 models answered; posted: median of the surviving drafts with the critic as one vote",
             "- gemini/gemini-3.6-flash: 95.0%",  # the first drafts are listed
             "- **Posted median**: 52.5%",
@@ -639,15 +639,16 @@ class NumericCritiqueTest(CritiqueTestCase):
         self.assertIsInstance(report, NumericReport)
         self.assertIsInstance(report.prediction, ExactBoundsDistribution)
         # Chances that vote: 65, 70, 60, 65, 75 and the critic's 70 -> median 67.5%; the discarded 10% does not count.
+        # Step 36: 90% of it, with 10% on the side the models call impossible.
         at, impossible = status_quo_share(report.prediction, StatusQuo(record_value, 0.675), "floor")
-        self.assertAlmostEqual(at, 0.675, delta=0.03)
-        self.assertLess(impossible, 0.01)
+        self.assertAlmostEqual(at, 0.9 * 0.675, delta=0.03)
+        self.assertAlmostEqual(impossible, 0.10, delta=0.01)
         comment = report.explanation
         self.assertIn("- Status quo (answer if nothing happens):", comment)
         self.assertIn("critic 239.24 (floor), 70%", comment)
         self.assertNotIn("gemini/gemini-3.6-flash 239.24 (floor), 10%", comment)  # discarded
         self.assertIn("- gemini/gemini-3.6-flash (percentiles 10%: ", comment)
-        self.assertRegex(comment, r"- Critic's own forecast \(one vote\): percentiles 10%: 239\.\d+, 20%: .*, 90%: 262")
+        self.assertRegex(comment, r"- Critic's own forecast \(one vote\): percentiles 10%: 239\.\d+, 20%: .*, 90%: 26[01]")
         self.assertIn("discard, factual error. Uses the Nov 6 close; the research has Nov 10. Not revised (ValueError)", comment)
         self.assertIn("- Critic's own forecast (one vote): percentiles ", comment)
         prompt = self.critic_calls[0][1]

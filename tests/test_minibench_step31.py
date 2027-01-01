@@ -2,8 +2,8 @@
 Step 31: two MiniBench changes during the round that started 2026-12-14. Offline tests for
 - a failed draft being replaced by the next model with share left (providers not yet asked first) until the
   target is reached or none is left;
-- the plan's order: the share with most room first, then the one with the largest part of its share left, so
-  Gemini 3.6 Flash and OpenRouter are used too.
+- the plan's order: the partner with the largest part of its share left first, so Gemini 3.6 Flash and
+  OpenRouter are used too. (Step 36: gpt-5-mini is planned apart, and may be asked again after a failure.)
 
 Run: uv run python -m unittest discover -s tests
 """
@@ -31,27 +31,29 @@ FULL = {AZ: 83.0, GF: 10.0, GQ: 20.0, OR: 12.0}
 
 
 class OrderTest(unittest.TestCase):
-    def run_day(self, questions: int, target: int = 2) -> list[list[str]]:
+    def run_day(self, questions: int) -> list[list[str]]:
         room = dict(FULL)
         plans = []
-        for _ in range(questions):
-            plan = minibench.plan_drafts(MODELS, room, target=target, day_room=room, full=FULL)
-            for model, _, quota in MODELS:
-                if model in plan:
-                    room[quota] -= 1
+        for done in range(questions):
+            plan = minibench.plan_question(MODELS, room, 4, room, dict.fromkeys(room, questions - done), FULL)
+            for name in plan:
+                room[next(q for m, _, q in MODELS if m == minibench.drafted_by(name))] -= 1
             plans.append(plan)
         return plans
 
-    def test_the_partner_of_the_big_share_rotates(self) -> None:
-        plans = self.run_day(8)
-        self.assertEqual(plans[:3], [["az", "gq"], ["or1", "az"], ["az", "gf"]])
-        for plan in plans:
-            self.assertIn("az", plan)
-        self.assertEqual({m for plan in plans[3:] for m in plan}, {"az", "gq", "or1", "gf"})
+    def test_the_partner_rotates(self) -> None:
+        partners = [[m for m in plan if not m.startswith("az")] for plan in self.run_day(40)]
+        self.assertEqual(partners[:3], [["gq"], ["or1"], ["gf"]])
+        self.assertEqual({m for plan in partners[3:8] for m in plan}, {"gq", "or1", "gf"})
 
-    def test_two_providers_on_as_many_questions_as_before(self) -> None:
-        plans = self.run_day(12 + 10 + 20)
-        self.assertEqual({len(plan) for plan in plans}, {2})
+    def test_every_question_of_a_busy_day_gets_four_drafts_from_two_providers(self) -> None:
+        full = {**FULL, AZ: 400.0}
+        with mock.patch.dict(FULL, full):
+            plans = self.run_day(12 + 10 + 20)
+        self.assertEqual({len(plan) for plan in plans}, {4})
+        for plan in plans:
+            self.assertGreaterEqual(len({m.split("#")[0] for m in plan}), 2)
+            self.assertLessEqual(sum(m.startswith("az") for m in plan), 3)
 
     def test_tried_providers_come_last(self) -> None:
         room = {**FULL, GF: 2.0}  # OpenRouter has the larger part left
@@ -100,16 +102,16 @@ class ReplacementTest(unittest.TestCase):
 
     def test_it_goes_on_until_none_is_left(self) -> None:
         asked, succeeded, failed, models = self.draft({"groq", "gemini", "openrouter"})
-        self.assertEqual(len(succeeded), 1)  # Azure
+        self.assertEqual(len(succeeded), 2)  # Azure twice: no other provider answered (step 36)
         self.assertEqual(sorted(set(asked)), ["azure", "gemini", "groq", "openrouter"])
-        self.assertEqual(len(models), len(set(models)))  # no model asked twice
-        self.assertEqual(len(models), 5)  # two OpenRouter models, Azure, Gemini, Groq
+        self.assertEqual(len(models), len(set(models)))  # no partner model asked twice, each draft its own name
+        self.assertEqual(asked, ["azure", "groq", "openrouter", "gemini", "azure"])
 
     def test_a_provider_out_of_share_is_not_asked(self) -> None:
         with mock.patch.dict(minibench.SHARES, {GF: 0, OR: 0}):
             asked, succeeded, _, _ = self.draft({"groq"})
-        self.assertEqual(asked, ["azure", "groq"])
-        self.assertEqual(len(succeeded), 1)
+        self.assertEqual(asked, ["azure", "groq", "azure"])
+        self.assertEqual(len(succeeded), 2)
 
     def test_near_the_close_one_draft_is_enough(self) -> None:
         asked, succeeded, _, _ = self.draft({"groq"}, deadline=time.monotonic() - 1)

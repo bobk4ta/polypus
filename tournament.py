@@ -164,18 +164,19 @@ CUP_TAVILY_PER_DAY_WITH_TOURNAMENT = 3  # one question x 3 (was 9)
 @dataclass(frozen=True)
 class Shares:
     """What the MiniBench workflow's runs may use per quota day (requests), Groq tokens a UTC day, Azure
-    dollars a UTC day, and Exa / Tavily searches a month."""
+    dollars a UTC day and a month, and Exa / Tavily searches a month."""
 
     requests: Mapping[str, int]
     groq_tokens: int
     azure_usd_day: float
     exa_month: int
     tavily_month: int
+    azure_usd_month: float
 
 
 # The tournament and MiniBench together: MiniBench's own shares (minibench.SHARES and the constants next
-# to it, unchanged) plus what the Cup frees at one question a day. Azure's dollars are the student credit
-# and stay at $0.50 a day.
+# to it, unchanged) plus what the Cup frees at one question a day. Azure's limits are the student credit's
+# (step 36): the same with and without the tournament.
 SHARED = Shares(
     requests={
         "gemini-3.6-flash": 10 + (5 - 2),
@@ -184,17 +185,18 @@ SHARED = Shares(
         "gemini-3.1-flash-lite": 240 + (40 - 15),
         "openrouter": 12 + (35 - 15),
         "groq-qwen3.8-27b": 60,  # a backstop; the tokens bind
-        "azure-gpt-5-mini": 60,  # a backstop; the dollars bind
+        "azure-gpt-5-mini": 400,
     },
     groq_tokens=102_500 + (12 - 4) * 7_500,
-    azure_usd_day=0.50,
+    azure_usd_day=2.00,
     exa_month=2_250 + (6 - CUP_EXA_PER_DAY_WITH_TOURNAMENT) * 31,
     tavily_month=450 + (9 - CUP_TAVILY_PER_DAY_WITH_TOURNAMENT) * 31,
+    azure_usd_month=12.00,
 )
 
 # What MiniBench leaves for each tournament question still expected (first claim): one draft from each
-# of four providers, the critic, the Flash-Lite utility calls, Groq at an expected 5,000 tokens, Azure
-# for a draft and the critic, two Exa and three Tavily searches.
+# of the three free providers, the critic, the Flash-Lite utility calls, Groq at an expected 5,000 tokens, Azure
+# for three drafts, the critic and a revision (step 36), two Exa and three Tavily searches.
 RESERVE_PER_QUESTION: dict[str, int] = {
     "gemini-3.6-flash": 1,
     "gemini-3.8-flash": 1,
@@ -202,10 +204,10 @@ RESERVE_PER_QUESTION: dict[str, int] = {
     "gemini-3.1-flash-lite": 0,
     "openrouter": 1,
     "groq-qwen3.8-27b": 1,
-    "azure-gpt-5-mini": 1,
+    "azure-gpt-5-mini": 5,
 }
 RESERVE_GROQ_TOKENS = 5_000
-RESERVE_AZURE_USD = 0.012
+RESERVE_AZURE_USD = 0.030
 RESERVE_EXA = 2
 RESERVE_TAVILY = 3
 # Tournament questions expected per day: for a quota day, 6 (more on only 2 of 83 measured days); for the
@@ -263,6 +265,7 @@ class Reserve:
     azure_usd: float = 0.0
     exa: int = 0
     tavily: int = 0
+    azure_usd_month: float = 0.0
 
 
 NO_RESERVE = Reserve()
@@ -278,6 +281,7 @@ def share_reserve(now: datetime, todo: int) -> Reserve:
         azure_usd=round(RESERVE_AZURE_USD * utc_day, 4),
         exa=math.ceil(RESERVE_EXA * month),
         tavily=math.ceil(RESERVE_TAVILY * month),
+        azure_usd_month=round(RESERVE_AZURE_USD * month, 4),
     )
 
 

@@ -143,10 +143,12 @@ jobs:
           ASKNEWS_API_KEY: ${{ secrets.ASKNEWS_API_KEY }}
           ASKNEWS_LEDGER_FILE: ".asknews_usage.json"
           # Per-run caps. The binding limits are MiniBench's shares (minibench.SHARES per provider
-          # day, Groq 60,000 tokens a day, Azure $0.50 a day, Exa 2,250 and Tavily 450 a month),
+          # day, Groq 102,500 tokens a day, Azure $2.00 a day and a hard stop of $12 a calendar month,
+          # Exa 2,250 and Tavily 450 a month),
           # counted from its ledger, and statelessly from its forecasts for any forecast the ledger
           # does not know (step 29); these only bound one run.
-          MAX_LLM_CALLS_PER_RUN: "200"
+          # Step 36: about 13 calls a question (4 utility calls, 4 to 6 drafts, retries, critic, revision), 23 at worst.
+          MAX_LLM_CALLS_PER_RUN: "400"
           MAX_METACULUS_REQUESTS_PER_RUN: "120"
           MAX_ASKNEWS_CALLS_PER_RUN: "36" # asknews_budget.PER_RUN["workflow"]; 0 calls while no key is set
           MAX_NEWS_REQUESTS_PER_RUN: "48"
@@ -157,8 +159,8 @@ jobs:
           MAX_GEMINI_LITE_FALLBACK_CALLS_PER_RUN: "240"
           MAX_GEMINI_CRITIC_CALLS_PER_RUN: "9"
           MAX_GROQ_CALLS_PER_RUN: "20"
-          MAX_AZURE_CALLS_PER_RUN: "60"
-          AZURE_MAX_USD_PER_RUN: "0.15"
+          MAX_AZURE_CALLS_PER_RUN: "150"
+          AZURE_MAX_USD_PER_RUN: "0.75"
           MAX_EXA_SEARCHES_PER_RUN: "30"
           MAX_MARKET_REQUESTS_PER_RUN: "120"
           PROVIDER_LEDGER_FILE: ".provider_usage_minibench.json"
