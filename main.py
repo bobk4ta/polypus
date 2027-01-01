@@ -17,7 +17,6 @@ from pydantic import BaseModel, Field
 
 # Runtime helpers (env validation, banners, dependency-warning suppression).
 from bot_helpers import (
-    ASKNEWS_ARCHIVE_COST,
     ASKNEWS_LATEST_NEWS_COST,
     AskNewsBudgetExceeded,
     MINIBENCH_SLUG,
@@ -74,6 +73,7 @@ from forecasting_tools.data_models.forecast_report import ResearchWithPrediction
 import asknews_budget
 import critic
 import free_news
+import measured_data
 import minibench
 import providers
 import tournament
@@ -97,12 +97,12 @@ dotenv.load_dotenv()
 logger = logging.getLogger(__name__)
 
 # Posted as the first line of every forecast comment, to compare results by version.
-BOT_VERSION = "v5.3 (multi-provider ensemble + critic, own CDF tails, repeated gpt-5-mini drafts, weekly updates, news: Tavily + Exa + market APIs)"
+BOT_VERSION = "v5.4 (multi-provider ensemble + critic, own CDF tails, repeated gpt-5-mini drafts, weekly updates, measured weather and price data, news: Tavily + Exa + market APIs)"
 # The per-question forecasting pipeline (prompts, models, research, critic, CDFs). v5.2
 # changed only which Cup questions a run picks; v5.3 (step 36) changed the CDFs of numeric
-# and date forecasts. Change it, not only BOT_VERSION, after any change to a prompt
+# and date forecasts; v5.4 (step 37) added the measured data and its prompt lines. Change it, not only BOT_VERSION, after any change to a prompt
 # or to the pipeline.
-PIPELINE_VERSION = "v5.3"
+PIPELINE_VERSION = "v5.4"
 
 # Forecasting ensemble: every question is forecast once by each model and the
 # median is posted. Free OpenRouter models only (IDs ending in ":free"; cost
@@ -465,6 +465,8 @@ class SearchQueries(NamedTuple):
     exa_news: str = ""
     exa_background: str = ""
     keywords: str = ""
+    # Step 37: the raw "DATA: ..." lines (measured_data.parse_data_lines checks them); () = none or not asked for.
+    data: tuple[str, ...] = ()
 
 
 MAX_SEARCH_QUERY_CHARS = 200
@@ -492,6 +494,7 @@ def parse_search_queries(text: str, fallback: str) -> SearchQueries:
         exa_news=found.get("EXA_NEWS", ""),
         exa_background=found.get("EXA_BACKGROUND", ""),
         keywords=found.get("KEYWORDS", ""),
+        data=measured_data.data_lines(text),
     )
 
 
@@ -538,11 +541,11 @@ class _PromptMeasure:
 
 
 # "asknews/news-summaries" research (polypus._search_asknews) makes one
-# latest-news search (6 articles, last 48 h) and one "news knowledge" archive
-# search (10 articles), 12 s apart, each with its own LLM-written query.
-ASKNEWS_CALLS_PER_QUESTION = ASKNEWS_LATEST_NEWS_COST + ASKNEWS_ARCHIVE_COST
+# latest-news search (6 articles, last 48 h) with its own LLM-written query.
+# Step 37: the archive search is never sent (asknews_budget.py: a one-off credit that does not renew).
+ASKNEWS_CALLS_PER_QUESTION = ASKNEWS_LATEST_NEWS_COST
 # Hard ceiling per question, enforced by RunGuards before each request.
-MAX_ASKNEWS_CALLS_PER_QUESTION = 7
+MAX_ASKNEWS_CALLS_PER_QUESTION = 1  # so RunGuards refuses an archive search (5 calls)
 
 # Research text that starts with this is a note, not research; it is posted in
 # the comment's research section and not sent to the summarizer.
@@ -583,6 +586,8 @@ class ResearchRecord:
     notes: list[str] = field(default_factory=list)
     exa: ExaResult | None = None
     markets: MarketResult | None = None
+    # Step 37: the weather / price block and its counts.
+    measured: measured_data.DataResult | None = None
     # Which sources were turned into dated-fact digests, and by which model ("" = none: v4.3 mode).
     digests: str = ""
 
@@ -613,13 +618,17 @@ def research_header_lines(record: ResearchRecord | None) -> list[str]:
         lines = ["*News research*: prediction-market APIs only (no news search results)"]
     elif record.provider == "GDELT":
         lines = [f"*News research*: free news search, GDELT DOC 2.0 API ({free_news.GDELT_CITATION})"]
+    elif record.measured is not None and record.measured.text:
+        lines = ["*News research*: none; measured data only (see the research section)"]
     else:
         lines = ["*News research*: none (see the research section)"]
+    if record.measured is not None and record.measured.text:
+        kinds = ", ".join(f"{kind} {count}" for kind, count in sorted(record.measured.found.items()))
+        lines.append(f"- Measured data, computed by code from official records ({kinds}): first in the research section")
     queries = record.queries
     if queries is not None:
         if record.provider == "AskNews":
             lines.append(f"- Latest news (last 48 h): `{queries.latest}`")
-            lines.append(f"- Archive (news knowledge): `{queries.archive}`")
         elif record.tavily is not None:
             lines.append(f"- Latest-news query: `{queries.latest}`")
             if queries.market and (record.markets is None or any(k == "market" for k, _ in record.tavily.searches)):
@@ -1184,6 +1193,8 @@ class polypus(ForecastBot):  # noqa: N801
     # Likewise for EXA_API_KEY, and the keyless market APIs.
     exa: ExaResearcher | None = None
     market_apis: MarketResearcher | None = None
+    # Step 37: weather and price data computed by code (one per run: a host that answers 429 is off).
+    measured: "measured_data.MeasuredData | None" = None
     ensemble_models: list[str] = ENSEMBLE_MODELS
     # Set by the entry point (critic_llms()); None = no critique step (plain median).
     critic_llms: list[GeneralLlm] | None = None
@@ -1241,6 +1252,8 @@ class polypus(ForecastBot):  # noqa: N801
         self.draft_providers: dict[str, dict[str, int]] = {}
         self.draft_failures: dict[str, dict[str, int]] = {}
         self._planned_drafts: dict[str, int] = {}
+        # Step 37, per question page URL: the measured data's counts for the safe log (kinds and counts only).
+        self.data_counts: dict[str, measured_data.DataResult] = {}
         self.draft_targets: dict[str, int] = {}  # step 30: the draft target chosen for each MiniBench question
         self._vote_weights: dict[str, list[int]] = {}
         # Every question's record, in order, for the job summary.
@@ -1404,6 +1417,10 @@ class polypus(ForecastBot):  # noqa: N801
                 summary_report if self.use_research_summary_to_forecast else research
             )
         self._compact_briefs[question.page_url] = self._compact_brief(question, research, summary_report)
+        # Step 37: the measured data, word for word, at the top of what every model, the critic and the comment get.
+        # Added only here, so that no digest or summary call can rewrite it.
+        research = self._with_measured_data(question, research)
+        research_to_use = self._with_measured_data(question, research_to_use)
         if self.minibench_target is not None and self.run_guards is not None:
             brief = await self._fitted_compact_brief(question, self._compact_briefs[question.page_url])
             if brief is None:
@@ -1479,35 +1496,49 @@ class polypus(ForecastBot):  # noqa: N801
         return None
 
     def _compact_brief(self, question: MetaculusQuestion, research: str, summary: str) -> str:
-        """The short brief for COMPACT_BRIEF_MODELS: the synthesis and the market prices, else cut research."""
+        """
+        The short brief for COMPACT_BRIEF_MODELS: the synthesis and the market prices, else cut research; the
+        measured data (step 37) goes first and is never cut.
+        """
         record = self._research_records.get(question.page_url)
         if record is not None and record.digests and summary:
             markets = record.markets.text if record.markets is not None else ""
             brief = f"*Synthesis of the news research:*\n{summary}\n\n{markets}".strip()
         else:
             brief = research
-        if len(brief) > MAX_COMPACT_BRIEF_CHARS:
-            brief = brief[:MAX_COMPACT_BRIEF_CHARS].rsplit(" ", 1)[0] + COMPACT_BRIEF_CUT
-        return f"{brief}\n\n{COMPACT_BRIEF_NOTE}"
+        room = MAX_COMPACT_BRIEF_CHARS - len(self._measured_block(question))
+        if len(brief) > room:
+            brief = brief[:room].rsplit(" ", 1)[0] + COMPACT_BRIEF_CUT
+        return f"{self._with_measured_data(question, brief)}\n\n{COMPACT_BRIEF_NOTE}"
+
+    def _measured_block(self, question: MetaculusQuestion) -> str:
+        record = self._research_records.get(question.page_url)
+        return record.measured.text if record is not None and record.measured is not None else ""
+
+    def _with_measured_data(self, question: MetaculusQuestion, research: str) -> str:
+        block = self._measured_block(question)
+        return f"{block}\n\n{research}" if block else research
 
     async def _fitted_compact_brief(self, question: MetaculusQuestion, brief: str) -> str | None:
         """
         MiniBench (step 36): `brief` cut so that the whole prompt (instructions, question, criteria) fits the input
         limit of every model in COMPACT_BRIEF_MODELS, which otherwise refuses it without a request; None when less
-        than MIN_COMPACT_BRIEF_CHARS of it would be left.
+        than MIN_COMPACT_BRIEF_CHARS of it would be left. The measured data at its top (step 37) is never cut.
         """
         limit = min(providers.MODELS[model].max_input_tokens for model in COMPACT_BRIEF_MODELS)
-        body = brief.removesuffix(COMPACT_BRIEF_NOTE).rstrip()
+        block = self._measured_block(question)
+        head = f"{block}\n\n" if block else ""
+        body = brief.removesuffix(COMPACT_BRIEF_NOTE).rstrip().removeprefix(head)
         for _ in range(3):  # the prompt's own clean-up of the text can shift its length a little
             length = await self._prompt_chars(question, brief)
             over = 0 if length is None else length - (3 * limit - 1)  # providers.estimate_tokens: 3 characters a token
             if over <= 0:
                 return brief
             keep = len(body) - over - len(COMPACT_BRIEF_CUT)
-            if keep < MIN_COMPACT_BRIEF_CHARS:
+            if keep < max(0, MIN_COMPACT_BRIEF_CHARS - len(head)):
                 return None
             body = body.removesuffix(COMPACT_BRIEF_CUT)[:keep].rsplit(" ", 1)[0] + COMPACT_BRIEF_CUT
-            brief = f"{body}\n\n{COMPACT_BRIEF_NOTE}"
+            brief = f"{head}{body}\n\n{COMPACT_BRIEF_NOTE}"
         return None
 
     async def _prompt_chars(self, question: MetaculusQuestion, research: str) -> int | None:
@@ -1812,7 +1843,7 @@ class polypus(ForecastBot):  # noqa: N801
 
             Today is {datetime.now().strftime("%Y-%m-%d")}.
 
-            The research every forecaster received (one of them may have had only its synthesis and market lines):
+            The research every forecaster received (one of them may have had only its measured data, synthesis and market lines):
             {research}
 
             The drafts:
@@ -2018,16 +2049,23 @@ class polypus(ForecastBot):  # noqa: N801
            as a last resort: one request, no retries.
         4. If that finds nothing either, the forecast goes ahead without
            research and the comment says why.
+        Before any of them (step 37) code fetches measured weather or price data
+        if the query writer asked for it (_try_measured_data).
         Every source uses the same two LLM-written queries (one LLM call). None
         of this fails the run, except a refusal by our own AskNews cap, which
         counts as a cap breach (the budget is checked first).
         """
         record = ResearchRecord()
         self._research_records[question.page_url] = record
-        asknews_skip = self._asknews_skip_reason()
-        if asknews_skip is None:
+        if self._measured_data_on():
             record.queries = await self._write_search_queries(question)
             logger.info(f"Search queries for {question.page_url}: {record.queries}")
+            await self._try_measured_data(question, record)
+        asknews_skip = self._asknews_skip_reason()
+        if asknews_skip is None:
+            if record.queries is None:
+                record.queries = await self._write_search_queries(question)
+                logger.info(f"Search queries for {question.page_url}: {record.queries}")
             research = await self._try_asknews(record)
             if research is not None:
                 record.provider = "AskNews"
@@ -2038,6 +2076,37 @@ class polypus(ForecastBot):  # noqa: N801
         if research is not None:
             return research
         return await self._try_free_news(question, record)
+
+    def _measured_data_on(self) -> bool:
+        """Step 37: off without a request cap (only the workflows set one) or with MEASURED_DATA=false."""
+        guards = self.run_guards
+        return guards is not None and guards.data_requests_remaining() >= 1 and measured_data.enabled()
+
+    async def _try_measured_data(self, question: MetaculusQuestion, record: ResearchRecord) -> None:
+        """The block for the query writer's DATA lines, in record.measured. Any failure only leaves it out."""
+        guards = self.run_guards
+        assert guards is not None and record.queries is not None
+        try:
+            if self.measured is None:
+                self.measured = measured_data.MeasuredData(
+                    measured_data.DataFetcher(guards.try_charge_data_request, guards.widen_data_question)
+                )
+            requests, invalid = measured_data.parse_data_lines(
+                "\n".join(record.queries.data), datetime.now(timezone.utc).date()
+            )
+            guards.start_data_question()
+            record.measured = await self.measured.research(
+                requests, unit=getattr(question, "unit_of_measure", None), invalid=invalid
+            )
+        except Exception as e:  # a bug here must not cost the forecast
+            logger.warning(f"Measured data failed ({e.__class__.__name__})")
+            record.measured = measured_data.DataResult(failed={"error": 1})
+        self.data_counts[question.page_url] = record.measured
+        if record.measured.failed or record.measured.invalid:
+            record.notes.append(
+                f"Measured data: {sum(record.measured.failed.values())} request(s) failed, "
+                f"{record.measured.invalid} invalid"
+            )
 
     def _asknews_calls_for_question(self) -> int:
         """Step 33: the calls this question's AskNews research takes: its kind's cap with a ledger, else both searches."""
@@ -2353,6 +2422,17 @@ class polypus(ForecastBot):  # noqa: N801
 
     async def _write_search_queries(self, question: MetaculusQuestion) -> SearchQueries:
         """One LLM call; any failure falls back to the question text."""
+        prompt = self._query_prompt(question, with_data=self._measured_data_on())
+        try:
+            text = await self.get_llm("summarizer", "llm").invoke(prompt)
+        except Exception as e:
+            logger.warning(f"Search query writer failed; using the question text: {e!r}")
+            text = ""
+        return parse_search_queries(text, fallback=question.question_text)
+
+    @staticmethod
+    def _query_prompt(question: MetaculusQuestion, with_data: bool) -> str:
+        """The query writer's prompt; `with_data` (step 37) also asks for the DATA lines."""
         prompt = clean_indents(
             f"""
             You write news search queries for a forecaster. The forecaster must predict:
@@ -2386,22 +2466,22 @@ class polypus(ForecastBot):  # noqa: N801
             KEYWORDS: <keywords>
             """
         )
-        try:
-            text = await self.get_llm("summarizer", "llm").invoke(prompt)
-        except Exception as e:
-            logger.warning(f"Search query writer failed; using the question text: {e!r}")
-            text = ""
-        return parse_search_queries(text, fallback=question.question_text)
+        if not with_data:
+            return prompt
+        start, end = prompt.split("Answer with exactly these six lines and nothing else:")
+        return (
+            f"{start}{measured_data.PROMPT_LINES}\n\n"
+            f"Answer with exactly these lines and nothing else:{end.rstrip()}\nDATA: <weather, price or none>\n"
+        )
 
     async def _search_asknews(self, queries: SearchQueries) -> tuple[str, int]:
         """(formatted articles, number of articles)."""
         # AskNewsSearcher.get_formatted_news_async with a separate query per
         # search (it sends the same query to both).
-        # Step 33: with the monthly ledger, MiniBench and Cup questions get the latest-news search only (1 call);
-        # the tournament gets both. Each search's reserved worst case is settled to the article text received.
+        # Step 37: one latest-news search (1 call); the archive search (5) is never sent. Its reserved worst case is
+        # settled to the article text received.
         searcher = AskNewsSearcher()
         account = self.run_guards.asknews_account if self.run_guards is not None else None
-        archive = account is None or account.per_question >= ASKNEWS_CALLS_PER_QUESTION
 
         def settle(cost: int, articles: list) -> None:
             if account is not None:
@@ -2423,26 +2503,12 @@ class polypus(ForecastBot):  # noqa: N801
             )
             hot_articles = hot_response.as_dicts
             settle(ASKNEWS_LATEST_NEWS_COST, hot_articles)
-            historical_articles = []
-            if archive:
-                await asyncio.sleep(searcher._default_rate_limit)
-                historical_response = await ask.news.search_news(
-                    query=queries.archive,
-                    n_articles=10,
-                    return_type="both",
-                    strategy="news knowledge",
-                    try_cache=searcher._default_try_cache,
-                )
-                historical_articles = historical_response.as_dicts
-                settle(ASKNEWS_ARCHIVE_COST, historical_articles)
         formatted_articles = "Here are the relevant news articles:\n\n"
         if hot_articles:
             formatted_articles += searcher._format_articles(hot_articles)
-        if historical_articles:
-            formatted_articles += searcher._format_articles(historical_articles)
-        if not hot_articles and not historical_articles:
+        else:
             formatted_articles += "No articles were found.\n\n"
-        return formatted_articles, len(hot_articles) + len(historical_articles)
+        return formatted_articles, len(hot_articles)
 
     async def summarize_research(self, question: MetaculusQuestion, research: str) -> str:
         # Don't spend an LLM call summarizing a "research skipped" note.
@@ -2496,6 +2562,7 @@ class polypus(ForecastBot):  # noqa: N801
             - If it doesn't match closely (a different event, threshold, deadline or resolution source), treat it as weak evidence.
             - Never invent or guess a market price: use only numbers that appear in the research.
             - Figures stated in the question (a current record, a threshold, a date) are correct as stated; if the research gives a different figure, use the question's.
+            - If the research starts with Measured data, code computed it from official records. For a weather or market-price question start from its combined share or table. Move away from it only for a specific dated reason you can name, such as a newer observation, an official forecast or a scheduled announcement. Without such a reason keep your probability within 10 points of it, and your Percentile 10 and 90 close to its P10 and P90.
             - The current value of any price, index, count or total is the one with the most recent date in the research (see "Latest values" when the research has that heading), never an older one. Write the value and its date when you use it.
             """
         )
@@ -3194,6 +3261,7 @@ async def run_research_only(
             "",
             *research_header_lines(record),
             "",
+            *([record.measured.text, ""] if record is not None and record.measured is not None and record.measured.text else []),
             *(["Research digests:", digested, ""] if digested is not research else []),
             "Research summary:",
             summary,
@@ -3974,13 +4042,19 @@ async def run_minibench(
             stats.comments_posted += 1
         else:
             stats.comments_pending.append(pick.post_id)
+        # Step 37: kinds and counts only, never a place, symbol, date, threshold or value.
+        data = getattr(bot, "data_counts", {}).get(question.page_url) or measured_data.DataResult()
+        for kind, count in data.found.items():
+            stats.measured[kind] = stats.measured.get(kind, 0) + count
         log("question-done", post=pick.post_id, drafts=drafts, target=draft_target or 0, by_provider=by_provider,
-            failed_by_provider=failed_by_provider, comment=published,
+            failed_by_provider=failed_by_provider, data=data.found, data_failed=data.failed, data_invalid=data.invalid,
+            comment=published,
             minutes=round((clock() - q_started) / 60, 2), source=pick.source)
 
     stats.azure_usd = guards.providers.azure_usd
     stats.tavily, stats.exa = guards.tavily_searches, guards.exa_searches
     stats.market_requests = guards.market_requests
+    stats.data_requests = guards.data_requests
     stats.llm_calls, stats.metaculus_requests = guards.llm_calls, guards.metaculus_requests
     stats.minutes = (clock() - started) / 60
     if tournament_on:
@@ -4040,11 +4114,23 @@ def drop_openrouter_models_no_longer_free(registry: providers.ProviderRegistry) 
         logger.warning(f"OpenRouter model {model} is off for this run: {why}")
 
 
+def measured_status(bot: polypus) -> str:
+    """Counts only (step 37)."""
+    if not measured_data.enabled():
+        return "off (MEASURED_DATA=false)"
+    results = list(bot.data_counts.values())
+    found, failed = (sum(sum(getattr(r, name).values()) for r in results) for name in ("found", "failed"))
+    off = ", ".join(sorted(bot.measured.fetcher.off)) if bot.measured is not None else ""
+    return (f"{found} block section(s), {failed} failed, {sum(r.invalid for r in results)} invalid line(s) in "
+            f"{len(results)} question(s)" + (f"; off after HTTP 429: {off}" if off else ""))
+
+
 def print_run_status(bot: polypus, guards: RunGuards) -> None:
     print(f"Run guards: {guards.summary()}")
     print(f"Tavily: {tavily_status(bot.tavily)}")
     print(f"Exa: {exa_status(bot.exa)}")
     print(f"Market APIs: {market_status(bot.market_apis)}")
+    print(f"Measured data: {measured_status(bot)}")
     print(f"GDELT: {gdelt_status(bot.free_news)}")
     print("\n".join(guards.providers.summary_lines()))
     print("\n".join(critique_summary_lines(bot.critique_log)))
@@ -4147,6 +4233,11 @@ if __name__ == "__main__":
         max_exa_searches_per_question=MAX_EXA_SEARCHES_PER_QUESTION,
         max_market_requests=int(os.getenv("MAX_MARKET_REQUESTS_PER_RUN", "16")),
         max_market_requests_per_question=MAX_MARKET_REQUESTS_PER_QUESTION,
+        # Step 37: weather and price data; per question 10 (45 for the one-request-per-year fallback).
+        max_data_requests=int(os.getenv("MAX_DATA_REQUESTS_PER_RUN", "300")),
+        max_alphavantage_per_day=measured_data.ALPHAVANTAGE_PER_DAY.get(
+            {"minibench": "workflow", "metaculus_cup": "cup"}.get(run_mode, ""), 0
+        ),
         max_llm_calls=int(os.getenv("MAX_LLM_CALLS_PER_RUN", "40")),
         max_metaculus_requests=int(os.getenv("MAX_METACULUS_REQUESTS_PER_RUN", "20")),
         max_asknews_calls=int(os.getenv("MAX_ASKNEWS_CALLS_PER_RUN", "14")),
@@ -4164,7 +4255,7 @@ if __name__ == "__main__":
     max_questions_per_run, cup_day_caps = cup_run_settings(os.environ, int(os.getenv("MAX_QUESTIONS_PER_RUN", "2")))
     if run_mode == "metaculus_cup" and cup_day_caps is not None:
         guards.providers.day_caps = cup_day_caps
-    # Step 33: AskNews's monthly / seasonal ledger (asknews_budget.py), so the bot-maker plan can never bill.
+    # Step 33: AskNews's monthly / seasonal ledger (asknews_budget.py), so the one-off credit is never overdrawn.
     # The Cup and the MiniBench workflow keep separate ledgers with fixed allotments.
     asknews_ledger_file = os.getenv("ASKNEWS_LEDGER_FILE")
     asknews_workflow = "workflow" if run_mode == "minibench" else "cup"

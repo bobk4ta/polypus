@@ -1,20 +1,17 @@
 """
-Step 33: AskNews for the bot-maker plan (key expected around 2027-01-01; no key is set yet). Standard
-library only.
-
-The plan (Metaculus's bot tournament resources page, read 2026-12-20): 1,000 calls a month, 4,000 calls
-for the tournament season, 5M tokens; a latest-news search (last 48 h) costs 1 call, anything that
-reaches the archive 5 (bot_helpers.asknews_request_cost). Returning bot makers renew each season.
+Step 37: AskNews on a one-off credit. The free Pro access was refused; the owner's account may still hold a single
+$15 credit, which pays for 600 /news calls of the last 48 hours at 1 credit each (anything older costs 5). THE CREDIT
+DOES NOT RENEW: not monthly, and not with a new season. No key is set. Standard library only.
 
 So that it can never bill, every AskNews request is checked against a ledger before it is sent and
-refused (AskNewsBudgetExceeded) unless it fits under a hard stop well inside the plan:
-- calls: 900 a month and 3,600 a season (seasons Jan-Apr, May-Aug, Sep-Dec);
-- tokens: 1,125,000 a month and 4,500,000 a season, counted as the article text received (characters /
-  3, the bot's usual high estimate), a request's worst case reserved before it is sent.
-The two workflows keep separate ledgers (separate Actions caches), so each has a fixed allotment and the
-allotments add up to the hard stop: the Cup 40 calls a month, the MiniBench workflow (MiniBench and the
-tournament) 860. Within the MiniBench workflow the tournament has first claim: a MiniBench question uses
-AskNews only beyond what the tournament questions still expected this month and season would take.
+refused (AskNewsBudgetExceeded) unless it fits under the hard stops:
+- calls: 200 a month and 560 a season (seasons Jan-Apr, May-Aug, Sep-Dec). The season stop is the whole credit less a
+  margin: once a season has used it, remove the key, because the next season's count starts at 0 and the credit does not;
+- tokens: 800,000 a month and 2,240,000 a season, counted as the article text received (characters / 3, the bot's
+  usual high estimate), a request's worst case reserved before it is sent (the calls always bind first).
+Only the MiniBench workflow (MiniBench and the tournament) uses it; the Cup gets none. Within the workflow the
+tournament has first claim: a MiniBench question uses AskNews only beyond what the tournament questions still expected
+this month and season would take. The archive search is never sent.
 
 A lost ledger (cache evicted) is never read as zero: every forecast of this bot in the month is then
 counted at its kind's per-question cap (the stateless floor), and earlier months of the season at the
@@ -29,16 +26,14 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Iterable, Mapping
 
-PLAN_CALLS_PER_MONTH = 1_000
-PLAN_CALLS_PER_SEASON = 4_000
-PLAN_TOKENS = 5_000_000
-STOP_CALLS_PER_MONTH = 900
-STOP_CALLS_PER_SEASON = 3_600
-STOP_TOKENS_PER_MONTH = 1_125_000
-STOP_TOKENS_PER_SEASON = 4_500_000
+CREDIT_CALLS = 600  # one-off, latest-news calls; it does not renew
+STOP_CALLS_PER_MONTH = 200
+STOP_CALLS_PER_SEASON = 560
+STOP_TOKENS_PER_MONTH = 800_000
+STOP_TOKENS_PER_SEASON = 2_240_000
 
 LATEST_COST = 1  # strategy "latest news", 6 articles
-ARCHIVE_COST = 5  # strategy "news knowledge", 10 articles
+ARCHIVE_COST = 5  # strategy "news knowledge": never sent (step 37); the worst case for an unknown kind
 # A request's worst case in tokens (reserved before it is sent; settled to the article text received).
 TOKENS_WORST = {LATEST_COST: 4_000, ARCHIVE_COST: 6_000}
 
@@ -52,17 +47,15 @@ class Allotment:
 
 
 ALLOTMENTS: dict[str, Allotment] = {
-    "cup": Allotment(40, 160, 50_000, 200_000),
-    "workflow": Allotment(860, 3_440, 1_075_000, 4_300_000),
+    "cup": Allotment(0, 0, 0, 0),
+    "workflow": Allotment(STOP_CALLS_PER_MONTH, STOP_CALLS_PER_SEASON, STOP_TOKENS_PER_MONTH, STOP_TOKENS_PER_SEASON),
 }
 
-# Calls per question: the tournament gets both searches (latest news + archive), MiniBench and the Cup
-# the latest-news search only. Expected a month: tournament ~110 x 6 = 660, MiniBench ~130 x 1, Cup 31 x 1:
-# about 821 of the 900.
-PER_QUESTION: dict[str, int] = {"tournament": LATEST_COST + ARCHIVE_COST, "minibench": LATEST_COST, "cup": LATEST_COST}
-# Calls per run (the workflow's MAX_ASKNEWS_CALLS_PER_RUN): the Cup at most 3 questions x 1; a MiniBench
-# workflow run at most 45 minutes: 4 tournament questions x 6 + 12 MiniBench questions x 1.
-PER_RUN: dict[str, int] = {"cup": 3, "workflow": 36}
+# Calls per question: one latest-news search for the tournament and, beyond the tournament's reserve, for MiniBench;
+# none for the Cup. Expected a month: tournament ~110-120, which leaves at most ~80 for MiniBench.
+PER_QUESTION: dict[str, int] = {"tournament": LATEST_COST, "minibench": LATEST_COST, "cup": 0}
+# Calls per run (the workflow's MAX_ASKNEWS_CALLS_PER_RUN): at most 45 minutes, 4 tournament + 12 MiniBench questions.
+PER_RUN: dict[str, int] = {"cup": 0, "workflow": 16}
 TOURNAMENT_PER_DAY_MONTH = 4.0  # tournament questions expected a day (tournament.QUESTIONS_PER_DAY_MONTH)
 
 

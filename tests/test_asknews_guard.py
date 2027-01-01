@@ -121,7 +121,7 @@ class AskNewsCapTest(unittest.TestCase):
 
         self.with_asknews_key()
         bot = self.make_bot()
-        self.guards.asknews_calls = 2  # 5 left < 6 per question
+        self.guards.asknews_calls = 7  # none left (step 37: one call a question)
         self.guards.max_news_requests = 24
         found = FreeNewsResult(items=[NewsItem("H", "https://n.org/1", "n.org", "2026-11-01", "latest", 0)])
         bot.free_news = mock.Mock(gdelt_disabled_reason=None)
@@ -137,14 +137,14 @@ class AskNewsCapTest(unittest.TestCase):
         self.assertEqual(research, found.text)
         writer.assert_awaited_once()
         bot.free_news.research.assert_awaited_once_with("l", "a")
-        self.assertIn("AskNews call cap reached (2/7 used", bot._research_records["u"].notes[0])
+        self.assertIn("AskNews call cap reached (7/7 used", bot._research_records["u"].notes[0])
 
     def test_research_skipped_when_no_source_can_run(self) -> None:
         import main
 
         self.with_asknews_key()
         bot = self.make_bot()
-        self.guards.asknews_calls = 2  # 5 left < 6 per question
+        self.guards.asknews_calls = 7  # none left (step 37: one call a question)
         self.guards.max_news_requests = main.MIN_NEWS_REQUESTS_TO_START - 1
         question = mock.Mock(question_text="q", page_url="u")
         with mock.patch.object(

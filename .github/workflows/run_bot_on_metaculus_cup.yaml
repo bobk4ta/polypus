@@ -96,7 +96,7 @@ jobs:
           AZURE_OPENAI_ENDPOINT: ${{ secrets.AZURE_OPENAI_ENDPOINT }}
           MAX_LLM_CALLS_PER_RUN: "60"
           MAX_METACULUS_REQUESTS_PER_RUN: "20"
-          MAX_ASKNEWS_CALLS_PER_RUN: "3" # step 33: asknews_budget.PER_RUN["cup"] (no key is set yet)
+          MAX_ASKNEWS_CALLS_PER_RUN: "0" # step 37: asknews_budget.PER_RUN["cup"]
           ASKNEWS_LEDGER_FILE: ".asknews_usage_cup.json"
           MAX_NEWS_REQUESTS_PER_RUN: "36"
           MAX_TAVILY_SEARCHES_PER_RUN: "9"
@@ -121,6 +121,10 @@ jobs:
           AZURE_MAX_USD_PER_RUN: "0.15"
           MAX_EXA_SEARCHES_PER_RUN: "6"
           MAX_MARKET_REQUESTS_PER_RUN: "24"
+          # Step 37: weather and price data computed by code (measured_data.py): on unless the variable is "false".
+          MEASURED_DATA: ${{ vars.MEASURED_DATA }}
+          MAX_DATA_REQUESTS_PER_RUN: "135"
+          ALPHAVANTAGE_API_KEY: ${{ secrets.ALPHAVANTAGE_API_KEY }} # optional (US stocks and ETFs); not set
           PROVIDER_LEDGER_FILE: ".provider_usage.json"
       - name: Save provider usage ledger
         if: always() && steps.guard.outputs.skip != 'true'

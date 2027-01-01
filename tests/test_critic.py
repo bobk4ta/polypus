@@ -321,7 +321,7 @@ class CritiqueTest(CritiqueTestCase):
         self.assertEqual(list(self.revision_research), [GEMINI_FLASH])  # only the flagged draft; Azure's has no error
         comment = report.explanation
         for part in (
-            "Bot version: v5.3 (multi-provider ensemble + critic, own CDF tails, repeated gpt-5-mini drafts, weekly updates, news: Tavily + Exa + market APIs)",
+            "Bot version: v5.4 (multi-provider ensemble + critic, own CDF tails, repeated gpt-5-mini drafts, weekly updates, measured weather and price data, news: Tavily + Exa + market APIs)",
             "*Ensemble*: 6 of 6 models answered; posted: median of the surviving drafts with the critic as one vote",
             "- gemini/gemini-3.6-flash: 95.0%",  # the first drafts are listed
             "- **Posted median**: 52.5%",

@@ -1,0 +1,116 @@
+{
+ "count": 4,
+ "results": [
+  {
+   "boundingPoints": [
+    {
+     "coordinates": [
+      -93.23133,
+      44.88523
+     ],
+     "type": "point"
+    }
+   ],
+   "stations": [
+    {
+     "id": "USW00014922",
+     "name": "MINNEAPOLIS ST. PAUL INTERNATIONAL AIRPORT, MN US",
+     "dataTypes": [
+      {
+       "id": "SNWD",
+       "startDate": "1938-04-09T00:00:00",
+       "endDate": "2026-12-27T23:59:59"
+      },
+      {
+       "id": "TMAX",
+       "startDate": "1938-04-09T00:00:00",
+       "endDate": "2026-12-27T23:59:59"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "boundingPoints": [
+    {
+     "coordinates": [
+      -93.17995,
+      44.9902
+     ],
+     "type": "point"
+    }
+   ],
+   "stations": [
+    {
+     "id": "USC00218450",
+     "name": "UNIVERSITY OF MN ST. PAUL, MN US",
+     "dataTypes": [
+      {
+       "id": "SNWD",
+       "startDate": "1993-09-01T00:00:00",
+       "endDate": "2026-12-24T23:59:59"
+      },
+      {
+       "id": "TMAX",
+       "startDate": "1963-01-01T00:00:00",
+       "endDate": "2026-12-24T23:59:59"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "boundingPoints": [
+    {
+     "coordinates": [
+      -93.35107,
+      45.06222
+     ],
+     "type": "point"
+    }
+   ],
+   "stations": [
+    {
+     "id": "USW00094960",
+     "name": "MINNEAPOLIS CRYSTAL AIRPORT, MN US",
+     "dataTypes": [
+      {
+       "id": "SNWD",
+       "startDate": "1998-04-17T00:00:00",
+       "endDate": "2004-03-17T23:59:59"
+      },
+      {
+       "id": "TMAX",
+       "startDate": "1997-10-01T00:00:00",
+       "endDate": "2026-12-27T23:59:59"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "boundingPoints": [
+    {
+     "coordinates": [
+      -93.2021,
+      44.8137
+     ],
+     "type": "point"
+    }
+   ],
+   "stations": [
+    {
+     "id": "US1MNDK0244",
+     "name": "EAGAN 1.9 W, MN US",
+     "dataTypes": [
+      {
+       "id": "SNWD",
+       "startDate": "2024-03-26T00:00:00",
+       "endDate": "2026-01-03T23:59:59"
+      }
+     ]
+    }
+   ]
+  }
+ ]
+}

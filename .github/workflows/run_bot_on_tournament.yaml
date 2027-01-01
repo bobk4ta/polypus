@@ -66,7 +66,7 @@ jobs:
           AZURE_OPENAI_ENDPOINT: ${{ secrets.AZURE_OPENAI_ENDPOINT }}
           MAX_LLM_CALLS_PER_RUN: "40"
           MAX_METACULUS_REQUESTS_PER_RUN: "20"
-          MAX_ASKNEWS_CALLS_PER_RUN: "14"
+          MAX_ASKNEWS_CALLS_PER_RUN: "0" # step 37
           MAX_NEWS_REQUESTS_PER_RUN: "24"
           MAX_TAVILY_SEARCHES_PER_RUN: "6"
           # v5.0: MAX_LLM_CALLS_PER_RUN is the total across providers; the per-provider
@@ -83,6 +83,10 @@ jobs:
           AZURE_MAX_USD_PER_RUN: "0.15"
           MAX_EXA_SEARCHES_PER_RUN: "4"
           MAX_MARKET_REQUESTS_PER_RUN: "16"
+          # Step 37: weather and price data computed by code (measured_data.py): on unless the variable is "false".
+          MEASURED_DATA: ${{ vars.MEASURED_DATA }}
+          MAX_DATA_REQUESTS_PER_RUN: "300"
+          ALPHAVANTAGE_API_KEY: ${{ secrets.ALPHAVANTAGE_API_KEY }} # optional (US stocks and ETFs); not set
           PROVIDER_LEDGER_FILE: ".provider_usage.json"
       - name: Save provider usage ledger
         if: always()

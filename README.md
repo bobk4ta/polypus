@@ -25,13 +25,18 @@ output, not advice of any kind.
 For each question:
 
 1. **Query plan.** A small "utility" model writes the search queries: latest news, background,
-   prediction markets, and keywords.
+   prediction markets, and keywords. For a question about weather or a market price it also names the
+   place or symbol, the dates and the threshold; code checks each field against fixed lists and ranges.
 2. **Research.**
+   - Measured data (`measured_data.py`): for weather and market prices, code computes a table and the share
+     beyond the threshold from official data (see "Data sources"). Weather mixes the station's own record
+     for the same dates with ensemble forecasts, by days ahead; prices are resampled from the last 250 daily
+     moves. The block goes unchanged to every model, to the critic and into the comment.
    - Prediction markets and public forecasts through their public APIs: Manifold, Kalshi and
      Polymarket (Polymarket only when running on GitHub Actions). Each price carries the date it is from.
    - Web and news search: Tavily (basic search: latest news and an archive search) and Exa (lite
-     search with highlights: news from the last 14 days and background). AskNews is used first when a
-     key is configured; GDELT's free news API is a single-request fallback when nothing else is available.
+     search with highlights: news from the last 14 days and background). AskNews (latest news only) is used
+     first when a key is configured; GDELT's free news API is a single-request fallback when nothing else is available.
    - One digest per source (dated facts, base rates, latest values, public forecasts), then a short
      synthesis that starts "As of <date>". The forecasters get this brief, not raw search results.
    - A matching public forecast (same event, criteria and deadline) is the stated starting point of
@@ -71,6 +76,19 @@ For each question:
 - Multiple-choice answers that do not sum to 100% are renormalised (within limits), with a minimum
   per option; percentiles beyond an open bound are reported as `>X` / `<X`.
 
+### Data sources
+
+The measured data comes from these public sources. Only coordinates, dates, variables and symbols are sent.
+
+- **Weather data by [Open-Meteo.com](https://open-meteo.com/) (CC BY 4.0)**: ECMWF and GFS ensemble forecasts,
+  and the historical archive where no station is suitable.
+- [NOAA NCEI](https://www.ncei.noaa.gov/) daily station records; [aviationweather.gov](https://aviationweather.gov/)
+  for an airport's coordinates and latest temperatures.
+- [Coinbase Exchange](https://exchange.coinbase.com/) daily candles for crypto prices.
+- [Frankfurter](https://frankfurter.dev/) for exchange rates, gold and silver.
+- [US Treasury](https://home.treasury.gov/) daily par yield curve rates.
+- [Alpha Vantage](https://www.alphavantage.co/) for US stocks and ETFs, only when a key is set.
+
 ### Guards on cost and requests
 
 - `providers.py` is an allowlist: only the listed models and hosts can be called, chat completions
@@ -80,7 +98,8 @@ For each question:
 - A failing model is switched off for the run, not retried in a loop; a billing or payment message
   puts a hold on that provider.
 - Metaculus requests are spaced at least 3 s apart, capped per run, and a 429 stops the run.
-- Search APIs and market APIs have per-question and per-run caps.
+- Search APIs, market APIs and the measured-data sources have per-question and per-run caps and a fixed list of
+  hosts; a measured-data source is off for the rest of the run after HTTP 429.
 
 ### Tournament lock
 
@@ -138,10 +157,11 @@ of git; on GitHub from repository secrets). Names only:
 | `TAVILY_API_KEY` | Tavily search. |
 | `EXA_API_KEY` | Exa search. |
 | `ASKNEWS_API_KEY` | Optional; AskNews research. |
+| `ALPHAVANTAGE_API_KEY` | Optional; daily prices of US stocks and ETFs. |
 
 Per-run caps are environment variables with defaults in the code (`MAX_LLM_CALLS_PER_RUN`,
 `MAX_METACULUS_REQUESTS_PER_RUN`, `MAX_QUESTIONS_PER_RUN`, `MAX_TAVILY_SEARCHES_PER_RUN`,
-`MAX_EXA_SEARCHES_PER_RUN`, `MAX_MARKET_REQUESTS_PER_RUN`, `AZURE_MAX_USD_PER_RUN`, the
+`MAX_EXA_SEARCHES_PER_RUN`, `MAX_MARKET_REQUESTS_PER_RUN`, `MAX_DATA_REQUESTS_PER_RUN`, `AZURE_MAX_USD_PER_RUN`, the
 `MAX_<PROVIDER>_CALLS_PER_RUN` family, …); the workflows set the values used on GitHub.
 
 ```

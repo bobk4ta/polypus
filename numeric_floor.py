@@ -282,15 +282,25 @@ def status_quo_bins(chance: float, cdf_size: int | None) -> int:
     return max(1, math.ceil(chance / status_quo_bin_share(cdf_size) - 1e-9))
 
 
+def _first_bin(location: float, bins: int, mirrored: bool) -> int:
+    """
+    The bin that holds a floor at `location`. Metaculus counts a value exactly on a grid line in the bin below the
+    line (step 37); seen from the other end of the axis (a ceiling, `mirrored`) that is the bin above it.
+    """
+    if mirrored:
+        return min(math.floor(location * bins + 1e-9), bins - 1)
+    return max(math.ceil(location * bins - 1e-9) - 1, 0)
+
+
 def _floor_points(
-    points: list[tuple[float, float]], location: float, chance: float, bins: int
+    points: list[tuple[float, float]], location: float, chance: float, bins: int, mirrored: bool = False
 ) -> list[tuple[float, float]]:
     """
     (CDF location, height) points for a floor at `location`: the model's points
     moved off the impossible side, then `chance` in whole bins from the start of
     the bin holding the floor, then the model's points above that.
     """
-    first_bin = min(math.floor(location * bins + 1e-9), bins - 1)
+    first_bin = _first_bin(location, bins, mirrored)
     share = status_quo_bin_share(bins + 1)
     result = [(first_bin / bins, STATUS_QUO_OUTSIDE)]
     filled = 0.0
@@ -338,7 +348,7 @@ def apply_status_quo(
         mirrored = sorted((1 - loc, 1 - height) for loc, height in points)
         built = sorted(
             (1 - loc, 1 - height)
-            for loc, height in _floor_points(mirrored, 1 - location, chance, bins)
+            for loc, height in _floor_points(mirrored, 1 - location, chance, bins, mirrored=True)
         )
     return [
         Percentile(percentile=round(height, 6), value=locator._cdf_location_to_nominal_location(loc))
@@ -376,7 +386,7 @@ def status_quo_distribution(
     if _in_range(exact, outer.value):
         heights = with_lower_tail(heights, *anchor, halving, open_free)
     heights = mirrored(heights)  # now the impossible side is the lower one
-    edge = min(math.floor(location * bins + 1e-9), bins - 1)
+    edge = _first_bin(location, bins, mirrored=not floor)
     with_side = with_side_share(heights, edge, open_side)
     declared = built
     if with_side != heights:
@@ -413,7 +423,7 @@ def status_quo_share(
     location = distribution._nominal_location_to_cdf_location(status_quo.value)
     span = status_quo_bins(status_quo.chance, len(cdf))
     if direction == "floor":
-        first = min(math.floor(location * bins + 1e-9), bins - 1)
+        first = _first_bin(location, bins, mirrored=False)
         last = min(first + span, bins)
         return cdf[last] - cdf[first], cdf[first]
     end = max(math.ceil(location * bins - 1e-9), 1)

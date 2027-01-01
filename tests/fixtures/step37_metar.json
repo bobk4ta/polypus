@@ -1,0 +1,37 @@
+[
+ {
+  "icaoId": "KMSP",
+  "obsTime": 1798840380,
+  "temp": 0,
+  "lat": 44.8852,
+  "lon": -93.2313
+ },
+ {
+  "icaoId": "KMSP",
+  "obsTime": 1798811580,
+  "temp": -0.6,
+  "lat": 44.8852,
+  "lon": -93.2313
+ },
+ {
+  "icaoId": "KMSP",
+  "obsTime": 1798779180,
+  "temp": -1.1,
+  "lat": 44.8852,
+  "lon": -93.2313
+ },
+ {
+  "icaoId": "KMSP",
+  "obsTime": 1798746780,
+  "temp": 1.1,
+  "lat": 44.8852,
+  "lon": -93.2313
+ },
+ {
+  "icaoId": "KMSP",
+  "obsTime": 1798703580,
+  "temp": -3.3,
+  "lat": 44.8852,
+  "lon": -93.2313
+ }
+]

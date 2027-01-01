@@ -214,7 +214,7 @@ class CommentTest(unittest.TestCase):
             report = asyncio.run(bot.forecast_questions([question()], return_exceptions=True))[0]
         self.assertIsInstance(report, BinaryReport)
         comment = report.explanation
-        self.assertIn("Bot version: v5.3 (multi-provider ensemble + critic, own CDF tails, repeated gpt-5-mini drafts, weekly updates, news: Tavily + Exa + market APIs)", comment)
+        self.assertIn("Bot version: v5.4 (multi-provider ensemble + critic, own CDF tails, repeated gpt-5-mini drafts, weekly updates, measured weather and price data, news: Tavily + Exa + market APIs)", comment)
         self.assertIn("- Latest-news query (last 14 days): `Sudan famine IPC`", comment)
         self.assertIn("Source: [a.org](https://a.org/1)", comment)  # research section
         self.assertIn("Summary of a.org and b.org.", comment)  # research summary

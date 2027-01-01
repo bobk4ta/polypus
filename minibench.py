@@ -762,6 +762,8 @@ class RunStats:
     tavily: int = 0
     exa: int = 0
     market_requests: int = 0
+    data_requests: int = 0  # step 37
+    measured: dict[str, int] = field(default_factory=dict)  # step 37: kind -> questions' block sections
     llm_calls: int = 0
     metaculus_requests: int = 0
     minutes: float = 0.0
@@ -794,6 +796,7 @@ class RunStats:
             f"- Private comments posted: {self.comments_posted}; pending (forecast without comment yet): "
             f"{len(self.comments_pending)} (posts {_safe_value(self.comments_pending)}); pending ones posted now: {self.pending_posted}",
             f"- Azure: ${self.azure_usd:.4f}; searches: Tavily {self.tavily}, Exa {self.exa}, market APIs {self.market_requests}",
+            f"- Measured data: {_safe_value(self.measured)}; requests {self.data_requests}",
             f"- LLM calls: {self.llm_calls}; Metaculus requests: {self.metaculus_requests}; minutes: {self.minutes:.1f}",
             f"- Stopped: {_safe_value(self.stopped or 'nothing-left')}",
         ]

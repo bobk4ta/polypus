@@ -340,6 +340,15 @@ class ProviderLedger:
         days[day] = int(days.get(day, 0)) + 1
         self.save()
 
+    def named_day_count(self, name: str) -> int:
+        """Requests counted today (UTC) under a name that is not a model quota (step 37: "alphavantage")."""
+        return int(self.data["days"].get(name, {}).get(self._day("UTC"), 0))
+
+    def add_named_call(self, name: str) -> None:
+        days = self.data["days"].setdefault(name, {})
+        days[self._day("UTC")] = self.named_day_count(name) + 1
+        self.save()
+
     def month_usd(self, name: str) -> float:
         return float(self.data["usd"].get(name, {}).get(self._month(), 0.0))
 

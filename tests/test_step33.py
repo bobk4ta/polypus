@@ -660,18 +660,16 @@ def account(kind: str = "minibench", used=None, allotment=None, ledger=None, tod
 class AskNewsBudgetTest(unittest.TestCase):
     def test_the_stops_are_inside_the_plan_and_the_allotments_add_up_to_them(self) -> None:
         a = asknews_budget
-        self.assertLess(a.STOP_CALLS_PER_MONTH, a.PLAN_CALLS_PER_MONTH)
-        self.assertLess(a.STOP_CALLS_PER_SEASON, a.PLAN_CALLS_PER_SEASON)
-        self.assertLess(a.STOP_TOKENS_PER_SEASON, a.PLAN_TOKENS)
+        self.assertLess(a.STOP_CALLS_PER_MONTH, a.STOP_CALLS_PER_SEASON)
+        self.assertLess(a.STOP_CALLS_PER_SEASON, a.CREDIT_CALLS)  # step 37: a one-off credit, not a plan
         self.assertEqual(sum(x.calls_month for x in a.ALLOTMENTS.values()), a.STOP_CALLS_PER_MONTH)
         self.assertEqual(sum(x.calls_season for x in a.ALLOTMENTS.values()), a.STOP_CALLS_PER_SEASON)
         self.assertEqual(sum(x.tokens_month for x in a.ALLOTMENTS.values()), a.STOP_TOKENS_PER_MONTH)
         self.assertEqual(sum(x.tokens_season for x in a.ALLOTMENTS.values()), a.STOP_TOKENS_PER_SEASON)
-        # the expected month fits: tournament ~110 x 6, MiniBench ~130 x 1 in the workflow; the Cup 31 x 1
-        self.assertLessEqual(110 * a.PER_QUESTION["tournament"] + 130 * a.PER_QUESTION["minibench"],
-                             a.ALLOTMENTS["workflow"].calls_month)
+        # the tournament's expected month fits (MiniBench gets what is left); the Cup gets none
+        self.assertLessEqual(30 * a.TOURNAMENT_PER_DAY_MONTH * a.PER_QUESTION["tournament"], a.ALLOTMENTS["workflow"].calls_month)
         self.assertLessEqual(31 * a.PER_QUESTION["cup"], a.ALLOTMENTS["cup"].calls_month)
-        self.assertEqual(a.PER_QUESTION["tournament"], bot_helpers.ASKNEWS_LATEST_NEWS_COST + bot_helpers.ASKNEWS_ARCHIVE_COST)
+        self.assertEqual(a.PER_QUESTION["tournament"], bot_helpers.ASKNEWS_LATEST_NEWS_COST)
         self.assertLessEqual(a.PER_QUESTION["tournament"], main.MAX_ASKNEWS_CALLS_PER_QUESTION)
         self.assertEqual(a.season_key(datetime(2027, 1, 1, tzinfo=UTC)), "2027-S1")
         self.assertEqual(a.season_key(datetime(2027, 4, 30, tzinfo=UTC)), "2027-S1")
@@ -689,27 +687,27 @@ class AskNewsBudgetTest(unittest.TestCase):
         # no key is added anywhere: only the secret's name
         for env in (mb_env, cup_env):
             self.assertEqual(env["ASKNEWS_API_KEY"], "${{ secrets.ASKNEWS_API_KEY }}")
-        # 4 tournament questions x 6 + 12 MiniBench questions x 1 in one 45-minute run
-        self.assertGreaterEqual(asknews_budget.PER_RUN["workflow"], 4 * 6 + 12)
+        # 4 tournament questions + 12 MiniBench questions, 1 call each, in one 45-minute run
+        self.assertGreaterEqual(asknews_budget.PER_RUN["workflow"], 4 + 12)
 
     def test_the_month_allotment_is_a_hard_stop(self) -> None:
-        acc = account("tournament", used=asknews_budget.Used(855, 0, 855, 0, "ledger"))
-        self.assertIsNone(acc.refusal(5))
-        acc.spend(5)
-        self.assertIsNotNone(acc.refusal(1))  # 860 reached
-        self.assertFalse(acc.can_start(6))
-        acc = account("tournament", used=asknews_budget.Used(0, 0, 3_438, 0, "ledger"))
-        self.assertIsNotNone(acc.refusal(5))  # the season
-        acc = account("tournament", used=asknews_budget.Used(0, 1_072_000, 0, 1_072_000, "ledger"))
+        acc = account("tournament", used=asknews_budget.Used(199, 0, 199, 0, "ledger"))
+        self.assertIsNone(acc.refusal(1))
+        acc.spend(1)
+        self.assertIsNotNone(acc.refusal(1))  # 200 reached
+        self.assertFalse(acc.can_start(1))
+        acc = account("tournament", used=asknews_budget.Used(0, 0, 560, 0, "ledger"))
+        self.assertIsNotNone(acc.refusal(1))  # the season
+        acc = account("tournament", used=asknews_budget.Used(0, 797_000, 0, 797_000, "ledger"))
         self.assertIsNotNone(acc.refusal(1))  # tokens: 4,000 reserved for a latest-news search do not fit
 
     def test_minibench_leaves_the_tournament_its_reserve(self) -> None:
         late = datetime(2027, 1, 30, 12, 0, tzinfo=UTC)
-        used = asknews_budget.Used(820, 0, 1_500, 0, "ledger")
+        used = asknews_budget.Used(194, 0, 194, 0, "ledger")
         mb = account("minibench", used=used, todo=1, now=late)
         tour = account("tournament", used=used, todo=1, now=late)
-        self.assertIsNone(tour.refusal(5))
-        self.assertIsNotNone(mb.refusal(1))  # 820 + (1 + 4 x 1.5 days) x 6 > 860
+        self.assertIsNone(tour.refusal(1))
+        self.assertIsNotNone(mb.refusal(1))  # 194 + (1 + 4 x 1.5 days) x 1 > 200
         # tournament off (no reserve): MiniBench may use the allotment
         self.assertIsNone(account("minibench", used=used, todo=None, now=late).refusal(1))
 
@@ -729,19 +727,19 @@ class AskNewsBudgetTest(unittest.TestCase):
             forecasts = [(60001, "tournament", NOW), (60002, "tournament", NOW), (50001, "minibench", NOW),
                          (50002, "minibench", NOW - timedelta(days=40))]  # last month: not counted
             used = asknews_budget.count_used(again, forecasts, NOW, asknews_budget.ALLOTMENTS["workflow"])
-            self.assertEqual((used.calls_month, used.unknown, used.mode), (6 + 6 + 1, 2, "ledger"))
+            self.assertEqual((used.calls_month, used.unknown, used.mode), (6 + 1 + 1, 2, "ledger"))
         lost = asknews_budget.Ledger(None)
         feb = datetime(2027, 2, 10, tzinfo=UTC)
         used = asknews_budget.count_used(lost, [(60001, "tournament", feb), (50001, "minibench", feb)], feb,
                                          asknews_budget.ALLOTMENTS["workflow"])
         self.assertEqual(used.mode, "stateless")
-        self.assertEqual(used.calls_month, 7)
-        self.assertEqual(used.calls_season, 7 + 860)  # January counted at its whole allotment
+        self.assertEqual(used.calls_month, 2)
+        self.assertEqual(used.calls_season, 2 + 200)  # January counted at its whole allotment
 
     def test_requests_go_through_the_account_before_they_are_sent(self) -> None:
         s29.restore_patches(self)
         guards = RunGuards(max_llm_calls=0, max_metaculus_requests=0, max_asknews_calls=100).install()
-        acc = account("tournament", used=asknews_budget.Used(855, 0, 855, 0, "ledger"))
+        acc = account("tournament", used=asknews_budget.Used(199, 0, 199, 0, "ledger"))
         guards.asknews_account = acc
         sent = []
 
@@ -751,13 +749,13 @@ class AskNewsBudgetTest(unittest.TestCase):
 
         async def go():
             async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-                await client.get("https://api.asknews.app/v1/news/search", params={"strategy": "news knowledge"})
+                await client.get("https://api.asknews.app/v1/news/search", params={"strategy": "latest news"})
                 with self.assertRaises(bot_helpers.AskNewsBudgetExceeded):
                     await client.get("https://api.asknews.app/v1/news/search", params={"strategy": "latest news"})
 
         asyncio.run(go())
-        self.assertEqual(sent, ["news knowledge"])
-        self.assertEqual(acc.calls, 5)
+        self.assertEqual(sent, ["latest news"])
+        self.assertEqual(acc.calls, 1)
 
     def test_asknews_only_where_a_ledger_counts_it(self) -> None:
         self.assertTrue(main.asknews_allowed(".asknews_usage.json", "minibench", None))
@@ -766,7 +764,7 @@ class AskNewsBudgetTest(unittest.TestCase):
         self.assertFalse(main.asknews_allowed(".x.json", "test_questions", None))
         self.assertFalse(main.asknews_allowed(".x.json", "metaculus_cup", [5]))
 
-    def test_latest_news_only_for_minibench_and_the_cup(self) -> None:
+    def test_latest_news_only_for_every_kind(self) -> None:
         calls = []
 
         class Response:
@@ -796,8 +794,7 @@ class AskNewsBudgetTest(unittest.TestCase):
                 return ""
 
         queries = main.SearchQueries("latest", "archive", "", "", "", "")
-        for kind, expected in (("minibench", ["latest news"]), ("cup", ["latest news"]),
-                               ("tournament", ["latest news", "news knowledge"])):
+        for kind, expected in (("minibench", ["latest news"]), ("cup", ["latest news"]), ("tournament", ["latest news"])):
             calls.clear()
             bot = main.polypus(publish_reports_to_metaculus=False,
                                llms={"default": main.free_openrouter_llm(0.3), "summarizer": main.free_openrouter_llm(0.3),

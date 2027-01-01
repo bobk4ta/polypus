@@ -639,7 +639,7 @@ class CupUnchangedByStep29Test(unittest.TestCase):
                          [providers.GEMINI_LITE, providers.GEMINI_LITE_FALLBACK])
         self.assertEqual(main.CRITIC_MODELS, [providers.GEMINI_CRITIC, providers.AZURE_GPT5_MINI])
         self.assertEqual((main.MIN_DRAFTS, main.MIN_DRAFT_PROVIDERS), (3, 2))
-        self.assertEqual(main.PIPELINE_VERSION, "v5.3")
+        self.assertEqual(main.PIPELINE_VERSION, "v5.4")
 
     def test_cup_bot_asks_every_draft_model_and_keeps_three_from_two(self) -> None:
         bot = main.polypus(publish_reports_to_metaculus=False, llms={

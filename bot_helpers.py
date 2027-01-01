@@ -122,6 +122,10 @@ class TavilyRequestRefused(BaseException):
     """
 
 
+class DataRequestRefused(Exception):
+    """Raised before a request to a measured-data host that try_charge_data_request did not count."""
+
+
 class PolymarketRequestRefused(Exception):
     """
     Raised before any request to a polymarket.com host outside GitHub Actions
@@ -414,6 +418,12 @@ class RunGuards:
       `max_market_requests` per run and `max_market_requests_per_question`;
       Polymarket only on GitHub Actions: elsewhere the charge is refused and
       any httpx request to a polymarket.com host raises PolymarketRequestRefused;
+    - every measured-data request (measured_data.py, step 37: weather and price
+      sources) is counted with `try_charge_data_request`: its fixed hosts only,
+      `max_data_requests` per run (default 0: off; only
+      the workflows set a cap), 10 per question, or 45 once `widen_data_question` is called
+      (the one-request-per-year fallback); any httpx request to one of those hosts
+      that was not charged raises DataRequestRefused;
     - every LLM call also goes through `providers` (providers.py): exact model
       allowlist, per-provider per-run and per-day caps, pacing, the Azure cost
       cap; and every httpx request is checked by
@@ -438,6 +448,8 @@ class RunGuards:
         max_exa_searches_per_question: int | None = None,
         max_market_requests: int = 0,
         max_market_requests_per_question: int | None = None,
+        max_data_requests: int = 0,
+        max_alphavantage_per_day: int = 0,
     ) -> None:
         # Default: in-memory ledger, default per-run caps (tests; main.py passes one with the ledger file).
         self.providers = providers or ProviderRegistry()
@@ -450,6 +462,12 @@ class RunGuards:
         self.max_market_requests_per_question = max_market_requests_per_question
         self.market_requests = 0
         self._market_requests_at_question_start = 0
+        self.max_data_requests = max_data_requests
+        self.max_alphavantage_per_day = max_alphavantage_per_day
+        self.data_requests = 0  # charged
+        self.data_requests_sent = 0
+        self._data_requests_at_question_start = 0
+        self._data_question_wide = False
         self.max_llm_calls = max_llm_calls
         self.max_metaculus_requests = max_metaculus_requests
         self.max_asknews_calls = max_asknews_calls
@@ -624,6 +642,59 @@ class RunGuards:
         log.info(f"Market-API request {self.market_requests}/{self.max_market_requests} ({host})")
         return True
 
+    def data_requests_remaining(self) -> int:
+        return self.max_data_requests - self.data_requests
+
+    def start_data_question(self) -> None:
+        self._data_requests_at_question_start = self.data_requests
+        self._data_question_wide = False
+
+    def widen_data_question(self) -> None:
+        """This question needs one request per past year (weather_data's fallback)."""
+        self._data_question_wide = True
+
+    def try_charge_data_request(self, url: str) -> bool:
+        """Count a measured-data request before it is sent; False = don't send it. Logs no URL: counts and host only."""
+        from urllib.parse import urlparse
+
+        import measured_data
+
+        log = logging.getLogger(__name__)
+        host = urlparse(url).hostname
+        if host not in measured_data.DATA_HOSTS:
+            log.warning(f"Not a measured-data host: {host}")
+            return False
+        if self.data_requests >= self.max_data_requests:
+            log.warning(f"Measured-data request cap of {self.max_data_requests} per run reached")
+            return False
+        per_question = (
+            measured_data.MAX_REQUESTS_PER_QUESTION_WIDE if self._data_question_wide
+            else measured_data.MAX_REQUESTS_PER_QUESTION
+        )
+        if self.data_requests - self._data_requests_at_question_start >= per_question:
+            log.warning(f"Measured-data request cap of {per_question} per question reached")
+            return False
+        if host == measured_data.ALPHAVANTAGE_HOST:
+            ledger = self.providers.ledger
+            if ledger.named_day_count("alphavantage") >= self.max_alphavantage_per_day:
+                log.warning(f"Alpha Vantage cap of {self.max_alphavantage_per_day} requests a day reached")
+                return False
+            ledger.add_named_call("alphavantage")
+        self.data_requests += 1
+        log.info(f"Measured-data request {self.data_requests}/{self.max_data_requests} ({host})")
+        return True
+
+    def _check_data_host(self, request: Any) -> None:
+        """Second layer: a request to a measured-data host that was not charged is never sent."""
+        import measured_data
+
+        if request.url.host not in measured_data.DATA_HOSTS:
+            return
+        if self.data_requests_sent >= self.data_requests:
+            self.budget_exceeded = True
+            raise DataRequestRefused(f"Refusing a request to {request.url.host}: not charged")
+        self.data_requests_sent += 1
+
     @staticmethod
     def _check_polymarket(request: Any) -> None:
         """Second layer: no request of this process reaches a polymarket.com host outside GitHub Actions."""
@@ -766,6 +837,7 @@ class RunGuards:
             guards._check_tavily(request)
             guards._check_exa(request)
             guards._check_polymarket(request)
+            guards._check_data_host(request)
             guards.providers.check_http_request(request)
             return await original_async_send(client, request, *args, **kwargs)
 
@@ -774,6 +846,7 @@ class RunGuards:
             guards._check_tavily(request)
             guards._check_exa(request)
             guards._check_polymarket(request)
+            guards._check_data_host(request)
             guards.providers.check_http_request(request)
             return original_sync_send(client, request, *args, **kwargs)
 
@@ -789,7 +862,8 @@ class RunGuards:
             f"Tavily searches: {self.tavily_searches}/{self.max_tavily_searches}, "
             f"news requests: {self.news_requests}/{self.max_news_requests}, "
             f"Exa searches: {self.exa_searches}/{self.max_exa_searches}, "
-            f"market-API requests: {self.market_requests}/{self.max_market_requests}; "
+            f"market-API requests: {self.market_requests}/{self.max_market_requests}, "
+            f"measured-data requests: {self.data_requests}/{self.max_data_requests}; "
             f"{self.providers.summary()}"
         )
 

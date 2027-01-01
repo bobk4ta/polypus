@@ -834,12 +834,16 @@ class CheapCheckTest(unittest.TestCase):
         self.assertEqual([step["uses"].split("@")[0] for step in steps[:check]], ["actions/checkout", "actions/cache/restore"])
         self.assertEqual(steps[check - 1]["with"]["path"], ".minibench_minutes.json")
         for step in steps[check + 1:]:
+            if step.get("name") == "Data check":  # step 37: fetches four fixed examples, forecasts nothing
+                self.assertEqual(step["if"], "inputs.data_check")
+                continue
             self.assertIn("steps.check.outputs.run == 'true'", step.get("if", ""))
         self.assertEqual(job["if"], "vars.BOT_WORKFLOW_HOME == github.repository && ("
                                     "vars.MINIBENCH_ENABLED == 'true' || vars.TOURNAMENT_ENABLED == 'true' || "
-                                    "inputs.target == 'bot-testing-area' || inputs.target == 'tournament-test' || inputs.check_only)")
+                                    "inputs.target == 'bot-testing-area' || inputs.target == 'tournament-test' || inputs.check_only || inputs.data_check)")
         for step in steps[check + 1:]:
-            self.assertIn("!inputs.check_only", step["if"])
+            if step.get("name") != "Data check":
+                self.assertIn("!inputs.check_only", step["if"])
         self.assertEqual(job["permissions"], {"actions": "read", "contents": "read"})
 
 
@@ -929,7 +933,7 @@ class CupUnchangedByStep26Test(unittest.TestCase):
         ledger = providers.ProviderLedger(None)
         ledger.add_usd("azure", 0.01)
         self.assertNotIn("usd_days", ledger.data)
-        self.assertEqual(main.PIPELINE_VERSION, "v5.3")
+        self.assertEqual(main.PIPELINE_VERSION, "v5.4")
         self.assertEqual(main.UPDATE_MIN_AGE_DAYS, 7)
         self.assertEqual(main.MIN_DRAFTS, 3)
 
@@ -941,7 +945,7 @@ class CupUnchangedByStep26Test(unittest.TestCase):
 
 
 # sha256 of the Cup workflow file in this repository.
-CUP_WORKFLOW_SHA256 = "36f601c359b3388d47912c6cb4a5f9b153c4c096db2e24d9be92691476cfe2ee"
+CUP_WORKFLOW_SHA256 = "9fcf740ddda482449bf96bf1493fa28c693115097ea2a476282a81f54ce2071f"
 
 
 if __name__ == "__main__":
