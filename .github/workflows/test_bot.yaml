@@ -88,11 +88,15 @@ jobs:
           MAX_GROQ_CALLS_PER_RUN: "2"
           MAX_AZURE_CALLS_PER_RUN: "2"
           AZURE_MAX_USD_PER_RUN: "0.06"
-          MAX_EXA_SEARCHES_PER_RUN: "2"
+          MAX_EXA_SEARCHES_PER_RUN: "4"
           MAX_MARKET_REQUESTS_PER_RUN: "8"
           # Step 37: weather and price data computed by code (measured_data.py): on unless the variable is "false".
           MEASURED_DATA: ${{ vars.MEASURED_DATA }}
           MAX_DATA_REQUESTS_PER_RUN: "45"
+          # Step 38: the page a question resolves by (source_pages.py): on unless the variable is "false". Without this
+          # cap it and the follow-up search are off.
+          SOURCE_PAGES: ${{ vars.SOURCE_PAGES }}
+          MAX_PAGE_REQUESTS_PER_RUN: "24"
           ALPHAVANTAGE_API_KEY: ${{ secrets.ALPHAVANTAGE_API_KEY }} # optional (US stocks and ETFs); not set
           PROVIDER_LEDGER_FILE: ".provider_usage.json"
           POST_ID: ${{ inputs.post_id }}

@@ -223,6 +223,26 @@ class ExaResearcher:
         )
         return result
 
+    async def follow_up(self, searches: list[tuple[str, str]], seen: set[str]) -> ExaResult:
+        """
+        Step 38: the one or two searches the digests asked for, as (kind, query) with kind "latest" or "archive".
+        Pages already `seen` (addresses without a final "/") are left out.
+        """
+        result = ExaResult()
+        found: dict[str, list[NewsItem]] = {"latest": [], "archive": []}
+        async with httpx.AsyncClient(
+            transport=self._transport, headers={"x-api-key": self._api_key}, follow_redirects=False, timeout=EXA_TIMEOUT,
+        ) as client:
+            for kind, query in searches:
+                if self.disabled_reason is not None or not self._try_charge():
+                    break
+                found[kind] += await self._search(client, search_body(query, kind, self._today()), kind, result)
+        fresh = {kind: [item for item in items if item.url.rstrip("/") not in seen] for kind, items in found.items()}
+        result.items = select_items(
+            fresh["latest"], fresh["archive"], terms=[], limit=MAX_ITEMS, max_latest=MAX_LATEST_ITEMS
+        )
+        return result
+
     async def _search(
         self, client: httpx.AsyncClient, body: dict[str, Any], kind: str, result: ExaResult
     ) -> list[NewsItem]:

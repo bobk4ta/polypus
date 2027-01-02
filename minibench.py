@@ -75,6 +75,8 @@ CUP_RESERVE_PER_DAY = 10
 OTHER_RESERVE = 30
 # A MiniBench run stops taking questions after this many minutes (the next check goes on).
 MAX_RUN_MINUTES = 45
+# The questions the per-run search caps are made for (a question takes about 3 minutes).
+QUESTIONS_PER_RUN = 15
 # A question is not started unless this much run time is left; also the shortest time to
 # its close for it to be started.
 QUESTION_MINUTES = 10
@@ -147,8 +149,9 @@ def forecasting_minutes_left(used_this_month: int, now: datetime) -> int:
 SHARES: dict[str, int] = {
     "gemini-3.6-flash": 10,  # 20 - Cup 5 - reserve 1 - margin 4
     "gemini-3.8-flash": 9,  # 20 - Cup 6 - reserve 1 - margin 4
-    "gemini-3.5-flash-lite": 175,  # 500 - Cup 80 - reserve 200 - margin 45
-    "gemini-3.1-flash-lite": 240,  # 500 - Cup 40 - reserve 200 - margin 20
+    # Step 38: the local pass is over, so 50 are kept for it instead of 200; a question takes 6 calls instead of 4.
+    "gemini-3.5-flash-lite": 325,  # 500 - Cup 80 - reserve 50 - margin 45
+    "gemini-3.1-flash-lite": 390,  # 500 - Cup 40 - reserve 50 - margin 20
     "openrouter": 12,  # 50 (whole account) - Cup 35 - margin 3 (failed requests count)
     # Step 29: Groq's share is in tokens (GROQ_TOKENS_PER_DAY); this request count is only a backstop.
     "groq-qwen3.8-27b": 60,
@@ -190,9 +193,10 @@ AZURE_USD_PER_MONTH = 12.00
 # checks): a lost ledger never reads as zero. Written into the new ledger, so it counts until the month ends.
 AZURE_USD_LOST_LEDGER = 1.00
 # Exa: $10 a month = 2,500 lite searches. Step 29: the local pass is over (its allowance is 0 until
-# a new pass is decided), so MiniBench gets a monthly share: 2,500 - Cup 31 x 6 - 64 (Test Bot runs,
-# margin) = 2,250. Monthly rather than daily, because a round's first day has about 40 questions.
-EXA_SEARCHES_PER_MONTH = 2_250
+# a new pass is decided), so MiniBench gets a monthly share: 2,500 - Cup 31 x 12 - 68 (Test Bot runs,
+# margin) = 2,060 (step 38: 4 searches a question). Monthly rather than daily, because a round's first day has about
+# 40 questions.
+EXA_SEARCHES_PER_MONTH = 2_060
 # Tavily: 1,000 credits a month (reset on the 1st): Cup 9 x 31 + reserve 8 x 31 = 527, and
 # about 20 for Test Bot runs; MiniBench gets 450.
 TAVILY_SEARCHES_PER_MONTH = 450
@@ -205,14 +209,14 @@ TAVILY_SEARCHES_PER_MONTH = 450
 PER_FORECAST: dict[str, int] = {
     "gemini-3.6-flash": 1,
     "gemini-3.8-flash": 1,
-    "gemini-3.5-flash-lite": 4,
+    "gemini-3.5-flash-lite": 6,
     "gemini-3.1-flash-lite": 0,
     "openrouter": 3,
     "groq-qwen3.8-27b": 1,
     "azure-gpt-5-mini": 6,  # step 36: 3 drafts, the critic, a revision, a retry
 }
 AZURE_USD_PER_FORECAST = 0.06  # step 36: above the live check of 2027-01-01 ($0.053 for five requests)
-EXA_PER_FORECAST = 2
+EXA_PER_FORECAST = 4
 TAVILY_PER_FORECAST = 3
 GROQ_TOKENS_PER_FORECAST = GROQ_TOKENS_PER_DRAFT_WORST
 
@@ -764,6 +768,9 @@ class RunStats:
     market_requests: int = 0
     data_requests: int = 0  # step 37
     measured: dict[str, int] = field(default_factory=dict)  # step 37: kind -> questions' block sections
+    page_requests: int = 0  # step 38
+    source_blocks: int = 0  # step 38: questions whose source page gave a block
+    follow_ups: int = 0  # step 38: follow-up searches sent
     llm_calls: int = 0
     metaculus_requests: int = 0
     minutes: float = 0.0
@@ -797,6 +804,7 @@ class RunStats:
             f"{len(self.comments_pending)} (posts {_safe_value(self.comments_pending)}); pending ones posted now: {self.pending_posted}",
             f"- Azure: ${self.azure_usd:.4f}; searches: Tavily {self.tavily}, Exa {self.exa}, market APIs {self.market_requests}",
             f"- Measured data: {_safe_value(self.measured)}; requests {self.data_requests}",
+            f"- Source page: {self.source_blocks} question(s); requests {self.page_requests}; follow-up searches {self.follow_ups}",
             f"- LLM calls: {self.llm_calls}; Metaculus requests: {self.metaculus_requests}; minutes: {self.minutes:.1f}",
             f"- Stopped: {_safe_value(self.stopped or 'nothing-left')}",
         ]

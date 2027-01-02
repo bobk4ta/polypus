@@ -26,19 +26,24 @@ For each question:
 
 1. **Query plan.** A small "utility" model writes the search queries: latest news, background,
    prediction markets, and keywords. For a question about weather or a market price it also names the
-   place or symbol, the dates and the threshold; code checks each field against fixed lists and ranges.
+   place or symbol, the dates and the threshold; code checks each field against fixed lists and ranges. It also
+   names the page the question resolves by.
 2. **Research.**
    - Measured data (`measured_data.py`): for weather and market prices, code computes a table and the share
      beyond the threshold from official data (see "Data sources"). Weather mixes the station's own record
-     for the same dates with ensemble forecasts, by days ahead; prices are resampled from the last 250 daily
+     for the same dates with ensemble forecasts, by days ahead (temperature forecasts are corrected by the
+     station's errors of the last two weeks); prices are resampled from the last 250 daily
      moves. The block goes unchanged to every model, to the critic and into the comment.
+   - Source page (`source_pages.py`): code opens the page the question resolves by, a utility model lists its newest
+     and earlier values, and code keeps only values whose numbers are on the page. This block, too, goes unchanged to
+     every model, the critic and the comment.
    - Prediction markets and public forecasts through their public APIs: Manifold, Kalshi and
      Polymarket (Polymarket only when running on GitHub Actions). Each price carries the date it is from.
    - Web and news search: Tavily (basic search: latest news and an archive search) and Exa (lite
      search with highlights: news from the last 14 days and background). AskNews (latest news only) is used
      first when a key is configured; GDELT's free news API is a single-request fallback when nothing else is available.
-   - One digest per source (dated facts, base rates, latest values, public forecasts), then a short
-     synthesis that starts "As of <date>". The forecasters get this brief, not raw search results.
+   - One digest per source (dated facts, base rates, latest values, public forecasts), at most two follow-up
+     searches (Exa) for what the digests found missing, then a short synthesis that starts "As of <date>". The forecasters get this brief, not raw search results.
    - A matching public forecast (same event, criteria and deadline) is the stated starting point of
      each forecast; the latest dated value of a price or count is the one that counts.
 3. **Multi-provider ensemble.** Five draft forecasts from five models on four providers:
@@ -80,9 +85,9 @@ For each question:
 
 The measured data comes from these public sources. Only coordinates, dates, variables and symbols are sent.
 
-- **Weather data by [Open-Meteo.com](https://open-meteo.com/) (CC BY 4.0)**: ECMWF and GFS ensemble forecasts,
-  and the historical archive where no station is suitable.
-- [NOAA NCEI](https://www.ncei.noaa.gov/) daily station records; [aviationweather.gov](https://aviationweather.gov/)
+- **Weather data by [Open-Meteo.com](https://open-meteo.com/) (CC BY 4.0)**: ECMWF and GFS ensemble forecasts and
+  their earlier runs, and the historical archive where no station is suitable (not for temperatures).
+- [NOAA NCEI](https://www.ncei.noaa.gov/) daily station records and the Global Summary of the Day; [aviationweather.gov](https://aviationweather.gov/)
   for an airport's coordinates and latest temperatures.
 - [Coinbase Exchange](https://exchange.coinbase.com/) daily candles for crypto prices.
 - [Frankfurter](https://frankfurter.dev/) for exchange rates, gold and silver.
@@ -100,6 +105,9 @@ The measured data comes from these public sources. Only coordinates, dates, vari
 - Metaculus requests are spaced at least 3 s apart, capped per run, and a 429 stops the run.
 - Search APIs, market APIs and the measured-data sources have per-question and per-run caps and a fixed list of
   hosts; a measured-data source is off for the rest of the run after HTTP 429.
+- Source pages: plain GETs with an honest User-Agent, only on hosts the question itself names (or English
+  Wikipedia), only at public IP addresses, with limits on time, size, redirects and requests. A site that refuses
+  (401, 403, 429 or a captcha) is left alone.
 
 ### Tournament lock
 
@@ -161,7 +169,7 @@ of git; on GitHub from repository secrets). Names only:
 
 Per-run caps are environment variables with defaults in the code (`MAX_LLM_CALLS_PER_RUN`,
 `MAX_METACULUS_REQUESTS_PER_RUN`, `MAX_QUESTIONS_PER_RUN`, `MAX_TAVILY_SEARCHES_PER_RUN`,
-`MAX_EXA_SEARCHES_PER_RUN`, `MAX_MARKET_REQUESTS_PER_RUN`, `MAX_DATA_REQUESTS_PER_RUN`, `AZURE_MAX_USD_PER_RUN`, the
+`MAX_EXA_SEARCHES_PER_RUN`, `MAX_MARKET_REQUESTS_PER_RUN`, `MAX_DATA_REQUESTS_PER_RUN`, `MAX_PAGE_REQUESTS_PER_RUN`, `AZURE_MAX_USD_PER_RUN`, the
 `MAX_<PROVIDER>_CALLS_PER_RUN` family, …); the workflows set the values used on GitHub.
 
 ```
@@ -191,8 +199,8 @@ Cup runs.
 It expects the secrets above and `CUP_GUARD_TOKEN` (a fine-grained token with Actions: read on the Cup's repository
 only). Repository variables: `BOT_WORKFLOW_HOME`, `CUP_REPO`, `MINIBENCH_ENABLED` (`true` turns MiniBench on),
 `TOURNAMENT_ENABLED` and `TOURNAMENT_PROJECT` (unset: the seasonal tournament is off). `MEASURED_DATA=false`
-turns the measured data off. The workflow input `data_check` fetches four fixed examples from its sources and
-forecasts nothing.
+turns the measured data off, `SOURCE_PAGES=false` the source pages. The workflow inputs `data_check` (four fixed
+examples from the measured-data sources) and `source_check` (ten fixed public pages) forecast nothing.
 
 ## License
 

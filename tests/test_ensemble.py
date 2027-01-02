@@ -136,7 +136,7 @@ class EnsembleRuleTest(unittest.TestCase):
         publish.assert_awaited_once()
         comment = report.explanation
         self.assertTrue(comment.startswith(f"# SUMMARY\nBot version: {main.BOT_VERSION}\n"))
-        self.assertIn("Bot version: v5.4 (multi-provider ensemble + critic, own CDF tails, repeated gpt-5-mini drafts, weekly updates, measured weather and price data, news: Tavily + Exa + market APIs)", comment)
+        self.assertIn("Bot version: v5.5 (multi-provider ensemble + critic, own CDF tails, repeated gpt-5-mini drafts, weekly updates, measured weather and price data, source page, news: Tavily + Exa + follow-up search + market APIs)", comment)
         # forecasting-tools still finds its SUMMARY / RESEARCH / FORECASTS sections.
         self.assertIn("Posted median", report.summary)
         report.research
@@ -221,8 +221,8 @@ class BudgetTest(unittest.TestCase):
     EXA_USD_PER_MONTH = 10.0
     # Per question, no retries and no parser fallback: the query plan, two source
     # digests, the synthesis, and one draft per model; v5.1: one critique and at
-    # most two revisions.
-    UTILITY_CALLS_PER_QUESTION = 4
+    # most two revisions; step 38: the source page's digest and the follow-up's.
+    UTILITY_CALLS_PER_QUESTION = 6
     DRAFTS_PER_QUESTION = len(main.ENSEMBLE_MODELS) + len(main.EXTRA_DRAFT_MODELS)
     CRITIQUE_CALLS_PER_QUESTION = 1 + critic.MAX_REVISIONS_PER_QUESTION
     # The critic's caps are the user's (step 16): 4 per run, 6 per day of Gemini 3.8 Flash's 20.
@@ -238,7 +238,7 @@ class BudgetTest(unittest.TestCase):
         self.assertEqual(questions, 3)
         # The total across providers: room for every draft retried once, or every parse by the LLM.
         per_question = self.UTILITY_CALLS_PER_QUESTION + self.DRAFTS_PER_QUESTION + self.CRITIQUE_CALLS_PER_QUESTION
-        self.assertEqual(per_question, 12)
+        self.assertEqual(per_question, 14)
         self.assertEqual(env["MAX_LLM_CALLS_PER_RUN"], 60)
         self.assertGreaterEqual(env["MAX_LLM_CALLS_PER_RUN"], questions * (per_question + self.DRAFTS_PER_QUESTION))
         # Step 33: the Cup searches AskNews latest news only (1 call a question), under its share of the plan.

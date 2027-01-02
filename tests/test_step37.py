@@ -253,13 +253,13 @@ class WeatherTest(unittest.TestCase):
             self.assertLess((last - first).days, 15)
             days = [first + timedelta(days=i) for i in range((last - first).days + 1)]
             return json.dumps({"utc_offset_seconds": 0, "daily": {"time": [d.isoformat() for d in days],
-                                                                  "temperature_2m_max": [float(d.year - 1990) for d in days]}})
+                                                                  "precipitation_sum": [float(d.year - 1990) for d in days]}})
 
         web = Web(**{"www.ncei.noaa.gov__access__services__search__v1__data": '{"results": []}',
                      "ensemble-api.open-meteo.com__v1__ensemble": 500, "archive-api.open-meteo.com__v1__archive": archive})
         widened = []
         fetcher = web.fetcher(widen=lambda: widened.append(1))
-        req = request("DATA: weather | X | 10 | 20 | none | tmax | 2027-01-05 | 2027-01-05 | day | none")
+        req = request("DATA: weather | X | 10 | 20 | none | precipitation | 2027-01-05 | 2027-01-05 | day | none")  # step 38: no longer for tmax and tmin
         result = asyncio.run(md.MeasuredData(fetcher, lambda: NOW).research([req]))
         asked = [r for r in web.requests if r.url.host == "archive-api.open-meteo.com"]
         self.assertEqual((len(asked), widened), (37, [1]))  # 1991-2026 and the last days
@@ -424,7 +424,7 @@ class FetcherTest(unittest.TestCase):
         self.assertFalse(RunGuards(0, 0).try_charge_data_request(url))  # off by default
         guards = RunGuards(0, 0, max_data_requests=300)
         self.assertFalse(guards.try_charge_data_request("https://example.com/"))
-        self.assertEqual(sum(guards.try_charge_data_request(url) for _ in range(50)), 10)
+        self.assertEqual(sum(guards.try_charge_data_request(url) for _ in range(50)), 20)  # step 38: was 10
         guards.start_data_question()
         guards.widen_data_question()
         self.assertEqual(sum(guards.try_charge_data_request(url) for _ in range(50)), 45)
@@ -611,7 +611,7 @@ class DataCheckTest(unittest.TestCase):
         flow = yaml.safe_load((WORKFLOWS / "run_bot_on_minibench.yaml").read_text())
         steps = flow["jobs"]["minibench_job"]["steps"]
         check = next(s for s in steps if s.get("id") == "check")
-        self.assertEqual(check["if"], "${{ !inputs.data_check }}")
+        self.assertEqual(check["if"], "${{ !inputs.data_check && !inputs.source_check }}")  # step 38
         run = [s for s in steps if "inputs.data_check" in str(s.get("if", "")) and s is not check]
         self.assertEqual([s.get("name") for s in run], [None, "Install uv", "Install dependencies", "Data check"])
         self.assertEqual(run[-1]["run"], "uv run python measured_data.py --check")

@@ -33,6 +33,11 @@ on:
         type: boolean
         required: false
         default: false
+      source_check:
+        description: "Only open ten fixed public pages (host, ok or failed, characters, seconds; nothing is forecast)"
+        type: boolean
+        required: false
+        default: false
 
 # MiniBench runs never overlap each other. Deliberately not the Cup's group: there a newer
 # pending run cancels an older pending one, which could be a Cup run. MiniBench yields to the
@@ -47,7 +52,7 @@ jobs:
     # Off unless the repository variable MINIBENCH_ENABLED or TOURNAMENT_ENABLED is "true": a skipped job
     # uses no runner and no Actions minutes. The live checks and a check-only run go regardless.
     # Step 34: and never outside BOT_WORKFLOW_HOME, whatever the inputs.
-    if: vars.BOT_WORKFLOW_HOME == github.repository && (vars.MINIBENCH_ENABLED == 'true' || vars.TOURNAMENT_ENABLED == 'true' || inputs.target == 'bot-testing-area' || inputs.target == 'tournament-test' || inputs.check_only || inputs.data_check)
+    if: vars.BOT_WORKFLOW_HOME == github.repository && (vars.MINIBENCH_ENABLED == 'true' || vars.TOURNAMENT_ENABLED == 'true' || inputs.target == 'bot-testing-area' || inputs.target == 'tournament-test' || inputs.check_only || inputs.data_check || inputs.source_check)
     runs-on: ubuntu-24.04 # pinned for the season, as the other workflows
     timeout-minutes: 55 # a run takes no new question after 45 minutes (minibench.MAX_RUN_MINUTES)
     permissions:
@@ -69,7 +74,7 @@ jobs:
       # Prints counts, post ids, timings and reasons only.
       - name: Cheap check
         id: check
-        if: ${{ !inputs.data_check }} # step 37: then nothing after it that forecasts runs either
+        if: ${{ !inputs.data_check && !inputs.source_check }} # steps 37, 38: then nothing after it that forecasts runs either
         run: python3 minibench_check.py
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -84,21 +89,25 @@ jobs:
           TOURNAMENT_ENABLED: ${{ vars.TOURNAMENT_ENABLED }}
           TOURNAMENT_PROJECT: ${{ vars.TOURNAMENT_PROJECT }}
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        if: (steps.check.outputs.run == 'true' && !inputs.check_only) || inputs.data_check
+        if: (steps.check.outputs.run == 'true' && !inputs.check_only) || inputs.data_check || inputs.source_check
         with:
           python-version: "3.11"
       - name: Install uv
-        if: (steps.check.outputs.run == 'true' && !inputs.check_only) || inputs.data_check
+        if: (steps.check.outputs.run == 'true' && !inputs.check_only) || inputs.data_check || inputs.source_check
         uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
         with:
           version: "0.13.1"
       - name: Install dependencies
-        if: (steps.check.outputs.run == 'true' && !inputs.check_only) || inputs.data_check
+        if: (steps.check.outputs.run == 'true' && !inputs.check_only) || inputs.data_check || inputs.source_check
         run: uv sync --locked
       # Step 37: no key and no secret; prints the example's name, ok or failed, and seconds per host.
       - name: Data check
         if: inputs.data_check
         run: uv run python measured_data.py --check
+      # Step 38: likewise no key and no secret; the ten pages are fixed in source_pages.py.
+      - name: Source check
+        if: inputs.source_check
+        run: uv run python source_pages.py --check
       # MiniBench's own counts (provider ledger, searches) and any comment still to post.
       # Separate from the Cup's ledger cache. A cache problem never fails the run: the
       # per-day shares are also counted from the bot's forecasts on Metaculus.
@@ -165,17 +174,21 @@ jobs:
           MAX_TAVILY_SEARCHES_PER_RUN: "45"
           MAX_OPENROUTER_CALLS_PER_RUN: "12"
           MAX_GEMINI_FLASH_CALLS_PER_RUN: "10"
-          MAX_GEMINI_LITE_CALLS_PER_RUN: "175"
-          MAX_GEMINI_LITE_FALLBACK_CALLS_PER_RUN: "240"
+          MAX_GEMINI_LITE_CALLS_PER_RUN: "325"
+          MAX_GEMINI_LITE_FALLBACK_CALLS_PER_RUN: "390"
           MAX_GEMINI_CRITIC_CALLS_PER_RUN: "9"
           MAX_GROQ_CALLS_PER_RUN: "20"
           MAX_AZURE_CALLS_PER_RUN: "150"
           AZURE_MAX_USD_PER_RUN: "0.75"
-          MAX_EXA_SEARCHES_PER_RUN: "30"
+          MAX_EXA_SEARCHES_PER_RUN: "60"
           MAX_MARKET_REQUESTS_PER_RUN: "120"
           # Step 37: weather and price data computed by code (measured_data.py): on unless the variable is "false".
           MEASURED_DATA: ${{ vars.MEASURED_DATA }}
           MAX_DATA_REQUESTS_PER_RUN: "300"
+          # Step 38: the page a question resolves by (source_pages.py): on unless the variable is "false". Without this
+          # cap it and the follow-up search are off.
+          SOURCE_PAGES: ${{ vars.SOURCE_PAGES }}
+          MAX_PAGE_REQUESTS_PER_RUN: "200"
           ALPHAVANTAGE_API_KEY: ${{ secrets.ALPHAVANTAGE_API_KEY }} # optional (US stocks and ETFs); not set
           PROVIDER_LEDGER_FILE: ".provider_usage_minibench.json"
           MINIBENCH_PENDING_FILE: ".minibench_pending.json"

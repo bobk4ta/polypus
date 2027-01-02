@@ -242,7 +242,7 @@ class OneDraftIsEnoughTest(unittest.TestCase):
         self.assertFalse(main.only_share_shortfalls(ValueError("x")))
 
     def test_a_used_up_utility_or_critic_share_never_fails_the_question(self) -> None:
-        ledger = ledger_with({"gemini-3.5-flash-lite": 175, "gemini-3.1-flash-lite": 240, "gemini-3.8-flash": 9})
+        ledger = ledger_with({"gemini-3.5-flash-lite": 325, "gemini-3.1-flash-lite": 390, "gemini-3.8-flash": 9})
         bot, _ = build_bot(self.fake, ledger=ledger, forecasts=forecast_times(6))
         report = run_forecast(bot, mb_question())
         self.assertNotIsInstance(report, BaseException)
@@ -366,9 +366,9 @@ class WholeRunTest(unittest.TestCase):
             self.assertIn("groq-tokens:", line)
             self.assertIn("left=azure-gpt-5-mini:", line)
             self.assertIn("openrouter:0", line.split(" left=")[1])  # 18 of 12: none left
-        # The six forecasts the ledger does not know: 2 Exa and 3 Tavily searches each (the run cap is not the share).
-        self.assertIn("exa-month:12,", start)
-        self.assertIn("exa-month:2238,", start.split(" left=")[1])
+        # The six forecasts the ledger does not know: 4 Exa and 3 Tavily searches each (the run cap is not the share).
+        self.assertIn("exa-month:24,", start)
+        self.assertIn("exa-month:2036,", start.split(" left=")[1])
         self.assertIn("groq-tokens:45000,", start)  # 6 x 7,500
         self.assertRegex(end, r"tavily-month:24 left=")  # + this run's two questions, 3 searches each
         ledger_line = next(line for line in log.lines if " ledger " in line)
@@ -438,7 +438,7 @@ class CountingTest(unittest.TestCase):
         self.assertEqual(counted.requests["gemini-3.6-flash"], 2 + 1)
         self.assertEqual(counted.groq_tokens, 9000 + 7500)
         self.assertAlmostEqual(counted.azure_usd, 0.02 + minibench.AZURE_USD_PER_FORECAST)
-        self.assertEqual((counted.exa_month, counted.tavily_month), (5 + 2, 7 + 3))
+        self.assertEqual((counted.exa_month, counted.tavily_month), (5 + 4, 7 + 3))
 
     def test_every_forecast_known_means_the_ledger_alone(self) -> None:
         counted = minibench.count_usage(forecast_times(6), NOW, known_posts=range(46880, 46886),
@@ -453,13 +453,13 @@ class CountingTest(unittest.TestCase):
         self.assertEqual(counted.mode, "stateless")
         self.assertEqual(counted.requests["openrouter"], 18)
         self.assertAlmostEqual(counted.azure_usd, 0.40)
-        self.assertEqual((counted.exa_month, counted.tavily_month), (12, 40))
+        self.assertEqual((counted.exa_month, counted.tavily_month), (24, 40))
 
     def test_a_missing_search_ledger_counts_every_forecasts_searches(self) -> None:
         counted = minibench.count_usage(forecast_times(3), NOW, known_posts=[46880, 46881, 46882], ledger_requests={},
                                         ledger_groq_tokens=0, ledger_azure_usd=0.0, ledger_exa_month=0,
                                         ledger_tavily_month=0, searches_known=False)
-        self.assertEqual((counted.exa_month, counted.tavily_month), (6, 9))
+        self.assertEqual((counted.exa_month, counted.tavily_month), (12, 9))
 
     def test_the_ledger_survives_a_run_and_keeps_forecasts_and_tokens(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
@@ -618,7 +618,7 @@ class SharesTest(unittest.TestCase):
     def test_workflow_caps(self) -> None:
         flow = yaml.safe_load((REPO_ROOT / ".github" / "workflows" / "run_bot_on_minibench.yaml").read_text())
         env = next(step["env"] for step in flow["jobs"]["minibench_job"]["steps"] if step.get("name") == "Run MiniBench")
-        self.assertEqual((env["MAX_EXA_SEARCHES_PER_RUN"], env["MAX_GROQ_CALLS_PER_RUN"]), ("30", "20"))
+        self.assertEqual((env["MAX_EXA_SEARCHES_PER_RUN"], env["MAX_GROQ_CALLS_PER_RUN"]), ("60", "20"))
         self.assertEqual((env["AZURE_MAX_USD_PER_RUN"], env["MAX_AZURE_CALLS_PER_RUN"]), ("0.75", "150"))  # step 36
         self.assertEqual(env["MAX_LLM_CALLS_PER_RUN"], "400")
         self.assertEqual(env["MAX_OPENROUTER_CALLS_PER_RUN"], "12")
@@ -639,7 +639,7 @@ class CupUnchangedByStep29Test(unittest.TestCase):
                          [providers.GEMINI_LITE, providers.GEMINI_LITE_FALLBACK])
         self.assertEqual(main.CRITIC_MODELS, [providers.GEMINI_CRITIC, providers.AZURE_GPT5_MINI])
         self.assertEqual((main.MIN_DRAFTS, main.MIN_DRAFT_PROVIDERS), (3, 2))
-        self.assertEqual(main.PIPELINE_VERSION, "v5.4")
+        self.assertEqual(main.PIPELINE_VERSION, "v5.5")
 
     def test_cup_bot_asks_every_draft_model_and_keeps_three_from_two(self) -> None:
         bot = main.polypus(publish_reports_to_metaculus=False, llms={

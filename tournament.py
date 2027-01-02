@@ -157,7 +157,7 @@ CUP_DAY_CAPS_WITH_TOURNAMENT: dict[str, int] = {
     "groq-qwen3.8-27b": 4,
     "azure-gpt-5-mini": 4,
 }
-CUP_EXA_PER_DAY_WITH_TOURNAMENT = 2  # one question x 2 (was 6 for three)
+CUP_EXA_PER_DAY_WITH_TOURNAMENT = 4  # one question x 4 (12 for three)
 CUP_TAVILY_PER_DAY_WITH_TOURNAMENT = 3  # one question x 3 (was 9)
 
 
@@ -181,26 +181,26 @@ SHARED = Shares(
     requests={
         "gemini-3.6-flash": 10 + (5 - 2),
         "gemini-3.8-flash": 9 + (6 - 2),
-        "gemini-3.5-flash-lite": 175 + (80 - 30),
-        "gemini-3.1-flash-lite": 240 + (40 - 15),
+        "gemini-3.5-flash-lite": 325 + (80 - 30),
+        "gemini-3.1-flash-lite": 390 + (40 - 15),
         "openrouter": 12 + (35 - 15),
         "groq-qwen3.8-27b": 60,  # a backstop; the tokens bind
         "azure-gpt-5-mini": 400,
     },
     groq_tokens=102_500 + (12 - 4) * 7_500,
     azure_usd_day=2.00,
-    exa_month=2_250 + (6 - CUP_EXA_PER_DAY_WITH_TOURNAMENT) * 31,
+    exa_month=2_060 + (12 - CUP_EXA_PER_DAY_WITH_TOURNAMENT) * 31,
     tavily_month=450 + (9 - CUP_TAVILY_PER_DAY_WITH_TOURNAMENT) * 31,
     azure_usd_month=12.00,
 )
 
 # What MiniBench leaves for each tournament question still expected (first claim): one draft from each
 # of the three free providers, the critic, the Flash-Lite utility calls, Groq at an expected 5,000 tokens, Azure
-# for three drafts, the critic and a revision (step 36), two Exa and three Tavily searches.
+# for three drafts, the critic and a revision (step 36), four Exa (step 38) and three Tavily searches.
 RESERVE_PER_QUESTION: dict[str, int] = {
     "gemini-3.6-flash": 1,
     "gemini-3.8-flash": 1,
-    "gemini-3.5-flash-lite": 4,
+    "gemini-3.5-flash-lite": 6,
     "gemini-3.1-flash-lite": 0,
     "openrouter": 1,
     "groq-qwen3.8-27b": 1,
@@ -208,7 +208,7 @@ RESERVE_PER_QUESTION: dict[str, int] = {
 }
 RESERVE_GROQ_TOKENS = 5_000
 RESERVE_AZURE_USD = 0.030
-RESERVE_EXA = 2
+RESERVE_EXA = 4
 RESERVE_TAVILY = 3
 # Tournament questions expected per day: for a quota day, 6 (more on only 2 of 83 measured days); for the
 # month (searches, AskNews, Actions minutes), 4 (the busiest measured week was 30, i.e. 4.3 a day; the

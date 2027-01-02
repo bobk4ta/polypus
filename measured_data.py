@@ -30,11 +30,11 @@ import httpx
 
 logger = logging.getLogger(__name__)
 
-USER_AGENT = "polypus-metaculus-bot/5.4 (Metaculus forecasting bot 'polypus'; low-volume research)"
+USER_AGENT = "polypus-metaculus-bot/5.5 (Metaculus forecasting bot 'polypus'; low-volume research)"
 BLOCK_PREFIX = "Measured data"
 REQUEST_SECONDS = 20.0
 QUESTION_SECONDS = 45.0
-MAX_REQUESTS_PER_QUESTION = 10
+MAX_REQUESTS_PER_QUESTION = 20  # step 38: 10 -> 20, a temperature can need 9 and a question may name two places
 # Only for the one-request-per-year fallback of weather_data (Open-Meteo's archive).
 MAX_REQUESTS_PER_QUESTION_WIDE = 45
 MAX_DATA_LINES = 2
@@ -48,6 +48,7 @@ DATA_HOSTS = (
     "aviationweather.gov",
     "ensemble-api.open-meteo.com",
     "archive-api.open-meteo.com",
+    "previous-runs-api.open-meteo.com",  # step 38
     "api.exchange.coinbase.com",
     "api.frankfurter.dev",
     "home.treasury.gov",
@@ -326,7 +327,8 @@ class DataFetcher:
                 raise DataError(f"{host}: request cap reached")
             started = self._clock()
             try:
-                status, body = await asyncio.wait_for(self._send(url, params), min(REQUEST_SECONDS, left))
+                async with asyncio.timeout(min(REQUEST_SECONDS, left)):
+                    status, body = await self._send(url, params)
             except (TimeoutError, httpx.TimeoutException):
                 if attempt == 2:
                     raise DataError(f"{host}: timeout") from None

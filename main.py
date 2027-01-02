@@ -74,6 +74,7 @@ import asknews_budget
 import critic
 import free_news
 import measured_data
+import source_pages
 import minibench
 import providers
 import tournament
@@ -97,12 +98,12 @@ dotenv.load_dotenv()
 logger = logging.getLogger(__name__)
 
 # Posted as the first line of every forecast comment, to compare results by version.
-BOT_VERSION = "v5.4 (multi-provider ensemble + critic, own CDF tails, repeated gpt-5-mini drafts, weekly updates, measured weather and price data, news: Tavily + Exa + market APIs)"
+BOT_VERSION = "v5.5 (multi-provider ensemble + critic, own CDF tails, repeated gpt-5-mini drafts, weekly updates, measured weather and price data, source page, news: Tavily + Exa + follow-up search + market APIs)"
 # The per-question forecasting pipeline (prompts, models, research, critic, CDFs). v5.2
 # changed only which Cup questions a run picks; v5.3 (step 36) changed the CDFs of numeric
-# and date forecasts; v5.4 (step 37) added the measured data and its prompt lines. Change it, not only BOT_VERSION, after any change to a prompt
-# or to the pipeline.
-PIPELINE_VERSION = "v5.4"
+# and date forecasts; v5.4 (step 37) added the measured data and its prompt lines; v5.5 (step 38) the source page and the
+# follow-up search. Change it, not only BOT_VERSION, after any change to a prompt or to the pipeline.
+PIPELINE_VERSION = "v5.5"
 
 # Forecasting ensemble: every question is forecast once by each model and the
 # median is posted. Free OpenRouter models only (IDs ending in ":free"; cost
@@ -173,10 +174,13 @@ MIN_ENSEMBLE_MODELS = 2
 # automatic and never a human's choice to rerun (FutureEval rules).
 UPDATE_MIN_AGE_DAYS = 7
 UPDATE_CLOSING_SOON_HOURS = 24
-# Per question at worst, as in tests/test_ensemble.BudgetTest: the 4 utility calls,
+# Step 38: the query plan, two digests and the synthesis, as before, plus the source page's digest and the follow-up's.
+UTILITY_CALLS_FIRST = 4
+UTILITY_CALLS_PER_QUESTION = 6
+# Per question at worst, as in tests/test_ensemble.BudgetTest: the 6 utility calls,
 # every draft sent twice (one retry each), the critique and its revisions.
 LLM_CALLS_PER_QUESTION_WORST_CASE = (
-    4 + 2 * (len(ENSEMBLE_MODELS) + len(EXTRA_DRAFT_MODELS)) + 1 + critic.MAX_REVISIONS_PER_QUESTION
+    UTILITY_CALLS_PER_QUESTION + 2 * (len(ENSEMBLE_MODELS) + len(EXTRA_DRAFT_MODELS)) + 1 + critic.MAX_REVISIONS_PER_QUESTION
 )
 # Step 36: on MiniBench and the tournament gpt-5-mini may be asked several times for one question.
 MINIBENCH_LLM_CALLS_PER_QUESTION = LLM_CALLS_PER_QUESTION_WORST_CASE + 2 * (minibench.REPEAT_ASKS - 1)
@@ -467,6 +471,8 @@ class SearchQueries(NamedTuple):
     keywords: str = ""
     # Step 37: the raw "DATA: ..." lines (measured_data.parse_data_lines checks them); () = none or not asked for.
     data: tuple[str, ...] = ()
+    # Step 38: the raw "PAGE: ..." lines (source_pages.choose checks them); () = none or not asked for.
+    pages: tuple[str, ...] = ()
 
 
 MAX_SEARCH_QUERY_CHARS = 200
@@ -495,6 +501,7 @@ def parse_search_queries(text: str, fallback: str) -> SearchQueries:
         exa_background=found.get("EXA_BACKGROUND", ""),
         keywords=found.get("KEYWORDS", ""),
         data=measured_data.data_lines(text),
+        pages=source_pages.page_lines(text),
     )
 
 
@@ -560,9 +567,33 @@ NEWS_RESEARCHER = "polypus/asknews-else-free-news"
 # comes from MAX_TAVILY_SEARCHES_PER_RUN (9 for the Cup's 3 questions, 3 for
 # Test Bot).
 MAX_TAVILY_SEARCHES_PER_QUESTION = 3
-# Exa lite searches ($0.004 each): the news query and the background query.
-# Per run: MAX_EXA_SEARCHES_PER_RUN (6 for the Cup's 3 questions, 2 for Test Bot).
-MAX_EXA_SEARCHES_PER_QUESTION = 2
+# Exa lite searches ($0.004 each): the news query and the background query, and up to MAX_FOLLOW_UPS (step 38).
+# Per run: MAX_EXA_SEARCHES_PER_RUN (12 for the Cup's 3 questions, 4 for Test Bot).
+MAX_EXA_SEARCHES_PER_QUESTION = 4
+EXA_FIRST_SEARCHES = 2
+# Step 38: the follow-up search. Each digest ends with one line that names the search for the most important fact still
+# missing; at most this many different ones are run as Exa lite searches (the source page's first, then Exa's, Tavily's).
+MAX_FOLLOW_UPS = 2
+FOLLOW_UP_SOURCE = "Follow-up search"
+FOLLOW_UP_MIN_TIME_TO_CLOSE = timedelta(minutes=15)
+FOLLOW_UP_LINES = """\
+End your answer with one more line: the one web search that would find the most important fact still missing for the forecast, for example the date of a planned vote, decision or release. Write the query as a natural phrase of 5 to 10 words with full names, in one of these forms ("news" finds the last two weeks, "background" anything older):
+FOLLOW-UP: news | <query>
+FOLLOW-UP: background | <query>
+FOLLOW-UP: none"""
+_FOLLOW_UP_LINE = re.compile(r"^[\s*#>`-]*FOLLOW-UP\s*\**\s*:.*$", re.I | re.M)
+_FOLLOW_UP = re.compile(r"FOLLOW-UP\s*\**\s*:\s*\**\s*(news|background)\s*\|\s*(.+)$", re.I)
+
+
+def split_follow_up(digest: str) -> tuple[str, tuple[str, str] | None]:
+    """A digest without its FOLLOW-UP lines, and the last one's search as ("latest" or "archive", query), or None."""
+    lines = _FOLLOW_UP_LINE.findall(digest)
+    match = _FOLLOW_UP.search(lines[-1].strip()) if lines else None
+    query = " ".join(match.group(2).strip("*`\"' ").split())[:MAX_SEARCH_QUERY_CHARS] if match else ""
+    search = ({"news": "latest", "background": "archive"}[match.group(1).lower()], query) if match and query else None
+    return _FOLLOW_UP_LINE.sub("", digest).strip(), search
+
+
 # Market-API requests (keyless): 3 searches, up to 3 shorter-keyword retries
 # and up to 2 Manifold multiple-choice lookups.
 MAX_MARKET_REQUESTS_PER_QUESTION = 8
@@ -588,6 +619,11 @@ class ResearchRecord:
     markets: MarketResult | None = None
     # Step 37: the weather / price block and its counts.
     measured: measured_data.DataResult | None = None
+    # Step 38: what the page the question resolves by says.
+    source: source_pages.SourceResult | None = None
+    # Step 38: the search each digest asked for ("source page", "Exa", "Tavily"), and what the follow-up found.
+    follow_ups: dict[str, tuple[str, str]] = field(default_factory=dict)
+    follow_up: ExaResult | None = None
     # Which sources were turned into dated-fact digests, and by which model ("" = none: v4.3 mode).
     digests: str = ""
 
@@ -620,11 +656,15 @@ def research_header_lines(record: ResearchRecord | None) -> list[str]:
         lines = [f"*News research*: free news search, GDELT DOC 2.0 API ({free_news.GDELT_CITATION})"]
     elif record.measured is not None and record.measured.text:
         lines = ["*News research*: none; measured data only (see the research section)"]
+    elif record.source is not None and record.source.text:
+        lines = ["*News research*: none; the source page only (see the research section)"]
     else:
         lines = ["*News research*: none (see the research section)"]
     if record.measured is not None and record.measured.text:
         kinds = ", ".join(f"{kind} {count}" for kind, count in sorted(record.measured.found.items()))
         lines.append(f"- Measured data, computed by code from official records ({kinds}): first in the research section")
+    if record.source is not None and record.source.text:
+        lines.append(f"- Source page read by code ({record.source.read} page(s)): at the top of the research section")
     queries = record.queries
     if queries is not None:
         if record.provider == "AskNews":
@@ -659,6 +699,9 @@ def research_header_lines(record: ResearchRecord | None) -> list[str]:
             ]
         if tavily.errors:
             lines.append(f"- Tavily problems: {'; '.join(tavily.errors)}")
+    if record.follow_up is not None:
+        for kind, search in record.follow_up.searches:
+            lines.append(f"- Follow-up search ({kind}): {search}")
     exa = record.exa
     if exa is not None:
         for kind, search in exa.searches:
@@ -1195,6 +1238,8 @@ class polypus(ForecastBot):  # noqa: N801
     market_apis: MarketResearcher | None = None
     # Step 37: weather and price data computed by code (one per run: a host that answers 429 is off).
     measured: "measured_data.MeasuredData | None" = None
+    # Step 38: opens the pages questions name (one per run, for the same reason).
+    page_fetcher: "source_pages.PageFetcher | None" = None
     ensemble_models: list[str] = ENSEMBLE_MODELS
     # Set by the entry point (critic_llms()); None = no critique step (plain median).
     critic_llms: list[GeneralLlm] | None = None
@@ -1254,6 +1299,10 @@ class polypus(ForecastBot):  # noqa: N801
         self._planned_drafts: dict[str, int] = {}
         # Step 37, per question page URL: the measured data's counts for the safe log (kinds and counts only).
         self.data_counts: dict[str, measured_data.DataResult] = {}
+        # Step 38: likewise for the source pages (only its counts are logged).
+        self.source_counts: dict[str, source_pages.SourceResult] = {}
+        self.follow_up_counts: dict[str, int] = {}  # the follow-up searches sent
+        self._researched = 0  # the questions this run has researched, the current one included
         self.draft_targets: dict[str, int] = {}  # step 30: the draft target chosen for each MiniBench question
         self._vote_weights: dict[str, list[int]] = {}
         # Every question's record, in order, for the job summary.
@@ -1406,6 +1455,7 @@ class polypus(ForecastBot):  # noqa: N801
         # synthesis. Without the Gemini utility models (or for AskNews / GDELT
         # research) `digested` is the raw research and this is v4.3's flow.
         digested = await self._digest_research(question, research)
+        digested = await self._add_follow_up(question, digested)
         summary_report = await self.summarize_research(question, digested)
         logger.info(f"Research summary for {question.page_url}:\n{summary_report}")
         if digested is not research:
@@ -1416,16 +1466,23 @@ class polypus(ForecastBot):  # noqa: N801
             research_to_use = (
                 summary_report if self.use_research_summary_to_forecast else research
             )
+        without_blocks = research
         self._compact_briefs[question.page_url] = self._compact_brief(question, research, summary_report)
-        # Step 37: the measured data, word for word, at the top of what every model, the critic and the comment get.
+        # Step 37, 38: the measured data and the source page, word for word, at the top of what every model, the critic
+        # and the comment get.
         # Added only here, so that no digest or summary call can rewrite it.
         research = self._with_measured_data(question, research)
         research_to_use = self._with_measured_data(question, research_to_use)
-        if self.minibench_target is not None and self.run_guards is not None:
+        if self.run_guards is not None:  # step 38: in the Cup and the Test Bot too, where a long prompt lost the draft
             brief = await self._fitted_compact_brief(question, self._compact_briefs[question.page_url])
-            if brief is None:
+            record = self._research_records.get(question.page_url)
+            if brief is None and record is not None and record.source is not None and record.source.compact:
+                # Step 38: the source page never costs a draft; the short brief goes without it then.
+                record.source.compact = ""
+                brief = await self._fitted_compact_brief(question, self._compact_brief(question, without_blocks, summary_report))
+            if brief is None and self.minibench_target is not None:
                 self._no_compact_brief.add(question.page_url)
-            else:
+            elif brief is not None:
                 self._compact_briefs[question.page_url] = brief
         draft_models = self._draft_models_for(question)
         outcomes = await asyncio.gather(
@@ -1498,7 +1555,7 @@ class polypus(ForecastBot):  # noqa: N801
     def _compact_brief(self, question: MetaculusQuestion, research: str, summary: str) -> str:
         """
         The short brief for COMPACT_BRIEF_MODELS: the synthesis and the market prices, else cut research; the
-        measured data (step 37) goes first and is never cut.
+        measured data (step 37) and the source page's values (step 38) go first and are never cut.
         """
         record = self._research_records.get(question.page_url)
         if record is not None and record.digests and summary:
@@ -1506,27 +1563,32 @@ class polypus(ForecastBot):  # noqa: N801
             brief = f"*Synthesis of the news research:*\n{summary}\n\n{markets}".strip()
         else:
             brief = research
-        room = MAX_COMPACT_BRIEF_CHARS - len(self._measured_block(question))
+        room = MAX_COMPACT_BRIEF_CHARS - len(self._code_blocks(question, compact=True))
         if len(brief) > room:
             brief = brief[:room].rsplit(" ", 1)[0] + COMPACT_BRIEF_CUT
-        return f"{self._with_measured_data(question, brief)}\n\n{COMPACT_BRIEF_NOTE}"
+        return f"{self._with_measured_data(question, brief, compact=True)}\n\n{COMPACT_BRIEF_NOTE}"
 
-    def _measured_block(self, question: MetaculusQuestion) -> str:
+    def _code_blocks(self, question: MetaculusQuestion, compact: bool = False) -> str:
+        """What code put together for this question: the measured data, then the source page (shorter if `compact`)."""
         record = self._research_records.get(question.page_url)
-        return record.measured.text if record is not None and record.measured is not None else ""
+        if record is None:
+            return ""
+        measured = record.measured.text if record.measured is not None else ""
+        source = "" if record.source is None else record.source.compact if compact else record.source.text
+        return "\n\n".join(block for block in (measured, source) if block)
 
-    def _with_measured_data(self, question: MetaculusQuestion, research: str) -> str:
-        block = self._measured_block(question)
+    def _with_measured_data(self, question: MetaculusQuestion, research: str, compact: bool = False) -> str:
+        block = self._code_blocks(question, compact)
         return f"{block}\n\n{research}" if block else research
 
     async def _fitted_compact_brief(self, question: MetaculusQuestion, brief: str) -> str | None:
         """
-        MiniBench (step 36): `brief` cut so that the whole prompt (instructions, question, criteria) fits the input
+        Step 36 (MiniBench) and 38 (all runs): `brief` cut so that the whole prompt (instructions, question, criteria) fits the input
         limit of every model in COMPACT_BRIEF_MODELS, which otherwise refuses it without a request; None when less
-        than MIN_COMPACT_BRIEF_CHARS of it would be left. The measured data at its top (step 37) is never cut.
+        than MIN_COMPACT_BRIEF_CHARS of it would be left. The blocks at its top (steps 37 and 38) are never cut.
         """
         limit = min(providers.MODELS[model].max_input_tokens for model in COMPACT_BRIEF_MODELS)
-        block = self._measured_block(question)
+        block = self._code_blocks(question, compact=True)
         head = f"{block}\n\n" if block else ""
         body = brief.removesuffix(COMPACT_BRIEF_NOTE).rstrip().removeprefix(head)
         for _ in range(3):  # the prompt's own clean-up of the text can shift its length a little
@@ -1843,7 +1905,7 @@ class polypus(ForecastBot):  # noqa: N801
 
             Today is {datetime.now().strftime("%Y-%m-%d")}.
 
-            The research every forecaster received (one of them may have had only its measured data, synthesis and market lines):
+            The research every forecaster received (one of them may have had only its measured data, source page values, synthesis and market lines):
             {research}
 
             The drafts:
@@ -2050,17 +2112,23 @@ class polypus(ForecastBot):  # noqa: N801
         4. If that finds nothing either, the forecast goes ahead without
            research and the comment says why.
         Before any of them (step 37) code fetches measured weather or price data
-        if the query writer asked for it (_try_measured_data).
+        if the query writer asked for it (_try_measured_data), and (step 38) opens the
+        page the question resolves by (_try_source_page).
         Every source uses the same two LLM-written queries (one LLM call). None
         of this fails the run, except a refusal by our own AskNews cap, which
         counts as a cap breach (the budget is checked first).
         """
         record = ResearchRecord()
         self._research_records[question.page_url] = record
-        if self._measured_data_on():
+        self._researched += 1
+        measured_on, pages_on = self._measured_data_on(), self._source_pages_on()
+        if measured_on or pages_on:
             record.queries = await self._write_search_queries(question)
-            logger.info(f"Search queries for {question.page_url}: {record.queries}")
-            await self._try_measured_data(question, record)
+            logger.info(f"Search queries for {question.page_url}: {record.queries._replace(pages=())}")
+            await asyncio.gather(
+                *([self._try_measured_data(question, record)] if measured_on else []),
+                *([self._try_source_page(question, record)] if pages_on else []),
+            )
         asknews_skip = self._asknews_skip_reason()
         if asknews_skip is None:
             if record.queries is None:
@@ -2107,6 +2175,56 @@ class polypus(ForecastBot):  # noqa: N801
                 f"Measured data: {sum(record.measured.failed.values())} request(s) failed, "
                 f"{record.measured.invalid} invalid"
             )
+
+    def _source_pages_on(self) -> bool:
+        """Step 38: off without a request cap (only the workflows set one) or with SOURCE_PAGES=false."""
+        guards = self.run_guards
+        return guards is not None and guards.page_requests_remaining() >= 1 and source_pages.enabled()
+
+    def _gemini_utility(self) -> FallbackLlm | None:
+        """The digests' model and its Gemini fallback; not OpenRouter's free models, whose requests are the drafts'."""
+        summarizer = self.get_llm("summarizer", "llm")
+        if not isinstance(summarizer, FallbackLlm):
+            return None
+        chain = [llm for llm in summarizer.available() if providers.provider_of(llm.model) == "gemini"]
+        return FallbackLlm(chain) if chain else None
+
+    async def _try_source_page(self, question: MetaculusQuestion, record: ResearchRecord) -> None:
+        """What the page the question resolves by says, in record.source. Any failure only leaves it out."""
+        guards = self.run_guards
+        assert guards is not None and record.queries is not None
+        try:
+            choices = source_pages.choose(
+                record.queries.pages, question.question_text, question.resolution_criteria, question.fine_print,
+                question.background_info,
+            )
+            utility = self._gemini_utility()
+            if not choices or utility is None:
+                return
+            if not self._extra_research_fits():
+                record.notes.append("Source page not read: the calls left are kept for the forecasts")
+                return
+            if self.page_fetcher is None:
+                self.page_fetcher = source_pages.PageFetcher(guards.try_charge_page_request)
+            guards.start_page_question()
+            read_at = datetime.now(timezone.utc)
+            pages, failed = await self.page_fetcher.read(choices)
+            record.source = source_pages.SourceResult(read=len(pages), failed=failed)
+            if pages:
+                answer = await utility.invoke(source_pages.digest_prompt(
+                    question.question_text, question.resolution_criteria, question.fine_print, pages,
+                    datetime.now().strftime("%Y-%m-%d"), FOLLOW_UP_LINES if self._follow_up_on() else "",
+                ))
+                answer = self._take_follow_up(record, "source page", answer)
+                record.source = source_pages.build_block(answer, pages, failed, read_at)
+        except Exception as e:  # a bug here must not cost the forecast
+            logger.warning(f"Source page failed ({e.__class__.__name__})")
+            record.source = source_pages.SourceResult(failed=["error"])
+        self.source_counts[question.page_url] = record.source
+        if record.source.failed:
+            record.notes.append(f"Source page: {len(record.source.failed)} page(s) not read ({', '.join(record.source.failed)})")
+        elif not record.source.text:
+            record.notes.append("Source page: read, but without a value for this question")
 
     def _asknews_calls_for_question(self) -> int:
         """Step 33: the calls this question's AskNews research takes: its kind's cap with a ledger, else both searches."""
@@ -2320,7 +2438,7 @@ class polypus(ForecastBot):  # noqa: N801
             if result is None or not result.text:
                 continue
             try:
-                digest = await self._digest_source(question, name, result.text)
+                digest = self._take_follow_up(record, name, await self._digest_source(question, name, result.text))
             except Exception as e:  # the raw results of this source are used instead
                 logger.warning(f"{name} digest failed ({e!r}); using its raw results")
                 parts.append(result.text)
@@ -2378,7 +2496,107 @@ class polypus(ForecastBot):  # noqa: N801
             """
         )
         logger.info(f"Digesting {source} results for {question.page_url}")
+        if source != FOLLOW_UP_SOURCE and self._follow_up_on():
+            prompt = f"{prompt}\n\n(End of the search results.)\n{FOLLOW_UP_LINES}"
         return await self.get_llm("summarizer", "llm").invoke(prompt)
+
+    def _follow_up_on(self) -> bool:
+        """Step 38: only where the source pages' request cap is set (the workflows); SOURCE_PAGES does not matter."""
+        return self.run_guards is not None and self.run_guards.max_page_requests > 0
+
+    def _take_follow_up(self, record: ResearchRecord, name: str, digest: str) -> str:
+        """The digest without its FOLLOW-UP line, whose search is kept in the record."""
+        if not self._follow_up_on():
+            return digest
+        digest, search = split_follow_up(digest)
+        if search is not None:
+            record.follow_ups[name] = search
+        return digest
+
+    def _follow_up_searches(self, question: MetaculusQuestion, record: ResearchRecord) -> list[tuple[str, str]]:
+        """The searches to run now; [] when none was asked for, the question closes soon or a budget is short."""
+        wanted: dict[str, tuple[str, str]] = {}
+        for name in ("source page", "Exa", "Tavily"):
+            if name in record.follow_ups:
+                wanted.setdefault(record.follow_ups[name][1].lower().rstrip("?. "), record.follow_ups[name])
+        closes = question.close_time
+        if closes is not None:
+            closes = closes if closes.tzinfo is not None else closes.replace(tzinfo=timezone.utc)
+            if closes - datetime.now(timezone.utc) < FOLLOW_UP_MIN_TIME_TO_CLOSE:
+                return []
+        searches = list(wanted.values())[:MAX_FOLLOW_UPS]
+        while searches and not self._extra_research_fits(follow_ups=len(searches)):
+            searches.pop()
+        return searches
+
+    def _extra_research_fits(self, follow_ups: int = 0) -> bool:
+        """
+        Step 38, part D: whether the source page (or, with `follow_ups` searches, the follow-up search) leaves enough
+        for what comes before it. The source page leaves every other question its four first utility calls; the
+        follow-up also their source page and their first Exa searches. So the follow-up goes first, then the page.
+        """
+        guards = self.run_guards
+        if guards is None:
+            return False
+        outlook = self.minibench_outlook if self.minibench_target is not None else None
+        others = max(0, outlook.todo - 1) if outlook is not None else 0
+        # This question, from here on: the page's digest, two digests and the synthesis, or the follow-up's digest and
+        # the synthesis.
+        here, each = (2, UTILITY_CALLS_PER_QUESTION - 1) if follow_ups else (UTILITY_CALLS_FIRST, UTILITY_CALLS_FIRST)
+        worst = MINIBENCH_LLM_CALLS_PER_QUESTION if self.minibench_target is not None else LLM_CALLS_PER_QUESTION_WORST_CASE
+        if self._llm_calls_left() < here + worst - UTILITY_CALLS_PER_QUESTION:
+            return False
+        if self._utility_calls_left() < here + each * others:
+            return False
+        in_this_run = min(others, max(0, minibench.QUESTIONS_PER_RUN - self._researched))
+        return not follow_ups or guards.exa_searches_remaining() >= follow_ups + EXA_FIRST_SEARCHES * in_this_run
+
+    def _utility_calls_left(self) -> int:
+        """Flash-Lite calls that this run and its quota day still allow, both models together."""
+        assert self.run_guards is not None
+        registry, left = self.run_guards.providers, 0
+        for model in (providers.GEMINI_LITE, providers.GEMINI_LITE_FALLBACK):
+            quota = providers.QUOTAS[providers.MODELS[model].quota]
+            if registry.unavailable_reason(model) is None:
+                left += min(registry.per_run[quota.name] - registry.calls[quota.name],
+                            registry.day_cap(quota) - registry.day_used(quota))
+        return left
+
+    async def _add_follow_up(self, question: MetaculusQuestion, digested: str) -> str:
+        """
+        `digested` plus the follow-up search: the results of the searches the digests asked for, digested in one call,
+        before the synthesis. Any failure, or nothing new, returns `digested` itself.
+        """
+        record = self._research_records.get(question.page_url)
+        if record is None or not self._follow_up_on() or self._exa_skip_reason() is not None:
+            return digested
+        try:
+            searches = self._follow_up_searches(question, record)
+            utility = self._gemini_utility()
+            if not searches or utility is None:
+                return digested
+            seen = {item.url.rstrip("/") for result in (record.tavily, record.exa) if result is not None
+                    for item in [*getattr(result, "market_items", []), *result.items]}
+            seen |= {address.rstrip("/") for address in (record.source.addresses if record.source is not None else [])}
+            assert self.exa is not None
+            if record.exa is None and self.run_guards is not None:  # Exa was not searched for this question yet
+                self.run_guards.start_exa_question()
+            record.follow_up = result = await self.exa.follow_up(searches, seen)
+            self.follow_up_counts[question.page_url] = len(result.searches)
+            logger.info(f"Follow-up search: {len(result.searches)} search(es), {len(result.items)} new page(s)")
+            if not result.items:
+                return digested
+            digest = await self._digest_source(question, FOLLOW_UP_SOURCE, result.text)
+        except Exception as e:  # a bug here must not cost the forecast
+            logger.warning(f"Follow-up search failed ({e.__class__.__name__})")
+            return digested
+        sources = [f"{n}. [{short_title(item.title)}]({item.url}) ({item.domain}, {item.date or 'date unknown'})"
+                   for n, item in enumerate(result.items, 1)]
+        section = (f"*Dated facts from the {FOLLOW_UP_SOURCE.lower()} (for what the first searches left open):*\n"
+                   f"{digest.strip()}\n\nSources ({FOLLOW_UP_SOURCE}):\n" + "\n".join(sources) + "\n")
+        if not record.digests:
+            record.digests = f"{FOLLOW_UP_SOURCE} ({utility.model.split('/', 1)[1]})"
+        return section if digested.startswith(RESEARCH_SKIPPED_PREFIX) else f"{digested}\n{section}"
 
     async def _try_free_news(self, question: MetaculusQuestion, record: ResearchRecord) -> str:
         guards = self.run_guards
@@ -2422,7 +2640,7 @@ class polypus(ForecastBot):  # noqa: N801
 
     async def _write_search_queries(self, question: MetaculusQuestion) -> SearchQueries:
         """One LLM call; any failure falls back to the question text."""
-        prompt = self._query_prompt(question, with_data=self._measured_data_on())
+        prompt = self._query_prompt(question, with_data=self._measured_data_on(), with_pages=self._source_pages_on())
         try:
             text = await self.get_llm("summarizer", "llm").invoke(prompt)
         except Exception as e:
@@ -2431,8 +2649,8 @@ class polypus(ForecastBot):  # noqa: N801
         return parse_search_queries(text, fallback=question.question_text)
 
     @staticmethod
-    def _query_prompt(question: MetaculusQuestion, with_data: bool) -> str:
-        """The query writer's prompt; `with_data` (step 37) also asks for the DATA lines."""
+    def _query_prompt(question: MetaculusQuestion, with_data: bool, with_pages: bool = False) -> str:
+        """The query writer's prompt; `with_data` (step 37) also asks for the DATA lines, `with_pages` (38) for PAGE."""
         prompt = clean_indents(
             f"""
             You write news search queries for a forecaster. The forecaster must predict:
@@ -2466,12 +2684,15 @@ class polypus(ForecastBot):  # noqa: N801
             KEYWORDS: <keywords>
             """
         )
-        if not with_data:
+        extra = [(measured_data.PROMPT_LINES, "DATA: <weather, price or none>")] if with_data else []
+        extra += [(source_pages.PROMPT_LINES, source_pages.ANSWER_LINE)] if with_pages else []
+        if not extra:
             return prompt
         start, end = prompt.split("Answer with exactly these six lines and nothing else:")
         return (
-            f"{start}{measured_data.PROMPT_LINES}\n\n"
-            f"Answer with exactly these lines and nothing else:{end.rstrip()}\nDATA: <weather, price or none>\n"
+            start + "\n".join(lines for lines, _ in extra) + "\n\n"
+            + f"Answer with exactly these lines and nothing else:{end.rstrip()}\n"
+            + "".join(f"{line}\n" for _, line in extra)
         )
 
     async def _search_asknews(self, queries: SearchQueries) -> tuple[str, int]:
@@ -2563,6 +2784,7 @@ class polypus(ForecastBot):  # noqa: N801
             - Never invent or guess a market price: use only numbers that appear in the research.
             - Figures stated in the question (a current record, a threshold, a date) are correct as stated; if the research gives a different figure, use the question's.
             - If the research starts with Measured data, code computed it from official records. For a weather or market-price question start from its combined share or table. Move away from it only for a specific dated reason you can name, such as a newer observation, an official forecast or a scheduled announcement. Without such a reason keep your probability within 10 points of it, and your Percentile 10 and 90 close to its P10 and P90.
+            - If the research has a block that starts with "Source page", code copied its values from the page this question resolves by: for the current value of what decides the question it outranks every article. The question is usually about a later date, so start from the newest value and judge from the earlier values how far it can move until then.
             - The current value of any price, index, count or total is the one with the most recent date in the research (see "Latest values" when the research has that heading), never an older one. Write the value and its date when you use it.
             """
         )
@@ -3253,7 +3475,9 @@ async def run_research_only(
         )
         research = await bot.run_research(question)
         digested = await bot._digest_research(question, research)
+        digested = await bot._add_follow_up(question, digested)
         summary = await bot.summarize_research(question, digested)
+        blocks = bot._code_blocks(question)
         record = bot._research_records.pop(question.page_url, None)
         lines = [
             f"## {question.question_text}",
@@ -3261,7 +3485,7 @@ async def run_research_only(
             "",
             *research_header_lines(record),
             "",
-            *([record.measured.text, ""] if record is not None and record.measured is not None and record.measured.text else []),
+            *([blocks, ""] if blocks else []),
             *(["Research digests:", digested, ""] if digested is not research else []),
             "Research summary:",
             summary,
@@ -4046,8 +4270,14 @@ async def run_minibench(
         data = getattr(bot, "data_counts", {}).get(question.page_url) or measured_data.DataResult()
         for kind, count in data.found.items():
             stats.measured[kind] = stats.measured.get(kind, 0) + count
+        # Step 38: counts only, never an address, a host, a title or a query.
+        follow_ups = getattr(bot, "follow_up_counts", {}).get(question.page_url, 0)
+        stats.follow_ups += follow_ups
+        source = getattr(bot, "source_counts", {}).get(question.page_url) or source_pages.SourceResult()
+        stats.source_blocks += int(bool(source.text))
         log("question-done", post=pick.post_id, drafts=drafts, target=draft_target or 0, by_provider=by_provider,
             failed_by_provider=failed_by_provider, data=data.found, data_failed=data.failed, data_invalid=data.invalid,
+            pages=source.read, pages_failed=len(source.failed), source_block=bool(source.text), follow_ups=follow_ups,
             comment=published,
             minutes=round((clock() - q_started) / 60, 2), source=pick.source)
 
@@ -4055,6 +4285,7 @@ async def run_minibench(
     stats.tavily, stats.exa = guards.tavily_searches, guards.exa_searches
     stats.market_requests = guards.market_requests
     stats.data_requests = guards.data_requests
+    stats.page_requests = guards.page_requests
     stats.llm_calls, stats.metaculus_requests = guards.llm_calls, guards.metaculus_requests
     stats.minutes = (clock() - started) / 60
     if tournament_on:
@@ -4125,12 +4356,24 @@ def measured_status(bot: polypus) -> str:
             f"{len(results)} question(s)" + (f"; off after HTTP 429: {off}" if off else ""))
 
 
+def source_status(bot: polypus) -> str:
+    """Counts only (step 38)."""
+    if not source_pages.enabled():
+        return "off (SOURCE_PAGES=false)"
+    results = list(bot.source_counts.values())
+    return (f"{sum(bool(r.text) for r in results)} block(s), {sum(r.read for r in results)} page(s) read, "
+            f"{sum(len(r.failed) for r in results)} failed, {sum(r.dropped for r in results)} value(s) dropped in "
+            f"{len(results)} question(s)")
+
+
 def print_run_status(bot: polypus, guards: RunGuards) -> None:
     print(f"Run guards: {guards.summary()}")
     print(f"Tavily: {tavily_status(bot.tavily)}")
     print(f"Exa: {exa_status(bot.exa)}")
     print(f"Market APIs: {market_status(bot.market_apis)}")
     print(f"Measured data: {measured_status(bot)}")
+    print(f"Source pages: {source_status(bot)}")
+    print(f"Follow-up searches: {sum(bot.follow_up_counts.values())} in {len(bot.follow_up_counts)} question(s)")
     print(f"GDELT: {gdelt_status(bot.free_news)}")
     print("\n".join(guards.providers.summary_lines()))
     print("\n".join(critique_summary_lines(bot.critique_log)))
@@ -4235,6 +4478,8 @@ if __name__ == "__main__":
         max_market_requests_per_question=MAX_MARKET_REQUESTS_PER_QUESTION,
         # Step 37: weather and price data; per question 10 (45 for the one-request-per-year fallback).
         max_data_requests=int(os.getenv("MAX_DATA_REQUESTS_PER_RUN", "300")),
+        # Step 38: the pages questions name, and the follow-up search; off without this cap.
+        max_page_requests=int(os.getenv("MAX_PAGE_REQUESTS_PER_RUN", "0")),
         max_alphavantage_per_day=measured_data.ALPHAVANTAGE_PER_DAY.get(
             {"minibench": "workflow", "metaculus_cup": "cup"}.get(run_mode, ""), 0
         ),

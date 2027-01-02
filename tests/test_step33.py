@@ -568,7 +568,7 @@ class SharesTest(unittest.TestCase):
         self.assertLessEqual(tournament.SHARED.groq_tokens + 4 * 7_500 + 7_500, 200_000)
         self.assertEqual(tournament.SHARED.azure_usd_day, minibench.AZURE_USD_PER_DAY)  # the credit is not stretched
         self.assertLessEqual(tournament.SHARED.exa_month + 31 * tournament.CUP_EXA_PER_DAY_WITH_TOURNAMENT, 2_500)
-        self.assertEqual(tournament.SHARED.exa_month + 31 * 2, minibench.EXA_SEARCHES_PER_MONTH + 31 * 6)
+        self.assertEqual(tournament.SHARED.exa_month + 31 * 4, minibench.EXA_SEARCHES_PER_MONTH + 31 * 12)
         self.assertEqual(tournament.SHARED.tavily_month + 31 * 3, minibench.TAVILY_SEARCHES_PER_MONTH + 31 * 9)
 
     def test_the_reserve_shrinks_through_the_day_and_month(self) -> None:

@@ -296,8 +296,8 @@ class SharesTest(unittest.TestCase):
         self.assertEqual(minibench.SHARES["openrouter"], 12)
         self.assertEqual(minibench.SHARES["gemini-3.6-flash"], 10)
         self.assertEqual((minibench.AZURE_USD_PER_RUN, minibench.AZURE_USD_PER_DAY), (0.75, 2.00))  # step 36
-        self.assertEqual(minibench.EXA_SEARCHES_PER_MONTH, 2_250)
-        self.assertEqual(main.PIPELINE_VERSION, "v5.4")
+        self.assertEqual(minibench.EXA_SEARCHES_PER_MONTH, 2_060)
+        self.assertEqual(main.PIPELINE_VERSION, "v5.5")
 
 
 class GroupPostsTest(unittest.TestCase):

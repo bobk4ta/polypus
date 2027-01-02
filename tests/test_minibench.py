@@ -634,8 +634,8 @@ class QuotaTest(unittest.TestCase):
     def test_shares_leave_the_cup_and_the_reserve_their_part(self) -> None:
         workflow = (REPO_ROOT / ".github" / "workflows" / "run_bot_on_metaculus_cup.yaml").read_text(encoding="utf-8")
         cup_caps = {n: int(v) for n, v in re.findall(r"^\s*(MAX_[A-Z_]+):\s*\"(\d+)\"", workflow, re.M)}
-        reserve_requests = {"gemini-3.6-flash": 1, "gemini-3.8-flash": 1, "gemini-3.5-flash-lite": 200,
-                          "gemini-3.1-flash-lite": 200, "openrouter": 0}
+        reserve_requests = {"gemini-3.6-flash": 1, "gemini-3.8-flash": 1, "gemini-3.5-flash-lite": 50,
+                          "gemini-3.1-flash-lite": 50, "openrouter": 0}
         for name, share in minibench.SHARES.items():
             quota = providers.QUOTAS[name]
             with self.subTest(quota=name):
@@ -678,7 +678,7 @@ class QuotaTest(unittest.TestCase):
         self.assertEqual(len(times), 3)  # the Cup's is not MiniBench's
         usage = minibench.stateless_usage(times, NOW)
         self.assertEqual(usage.requests["openrouter"], 6)
-        self.assertEqual(usage.exa_today, 4)
+        self.assertEqual(usage.exa_today, 8)
         self.assertEqual(usage.tavily_month, 3 * 3 if times[2].month == 12 else 6)
         self.assertAlmostEqual(usage.azure_usd, 2 * minibench.AZURE_USD_PER_FORECAST)
 
@@ -700,9 +700,9 @@ class QuotaTest(unittest.TestCase):
         guards = make_guards()
         usage = minibench.stateless_usage([NOW - timedelta(hours=1)] * 5, NOW)
         searches = minibench.SearchLedger(None)
-        searches.exa_months = {"2026-12": 2240}
+        searches.exa_months = {"2026-12": 2050}
         main.configure_minibench_quotas(guards, usage, searches, NOW)
-        self.assertEqual(guards.max_exa_searches, 10)  # 2,250 a month - max(2,240, 10)
+        self.assertEqual(guards.max_exa_searches, 10)  # 2,060 a month - max(2,050, 20)
         self.assertEqual(guards.max_tavily_searches, 45)  # min(run cap 45, 450 - 15)
         self.assertEqual(guards.providers.day_floors["gemini-3.6-flash"], 5)
         self.assertEqual(guards.providers.azure_usd_cap, 0.15)
@@ -837,12 +837,15 @@ class CheapCheckTest(unittest.TestCase):
             if step.get("name") == "Data check":  # step 37: fetches four fixed examples, forecasts nothing
                 self.assertEqual(step["if"], "inputs.data_check")
                 continue
+            if step.get("name") == "Source check":  # step 38: opens ten fixed pages, forecasts nothing
+                self.assertEqual(step["if"], "inputs.source_check")
+                continue
             self.assertIn("steps.check.outputs.run == 'true'", step.get("if", ""))
         self.assertEqual(job["if"], "vars.BOT_WORKFLOW_HOME == github.repository && ("
                                     "vars.MINIBENCH_ENABLED == 'true' || vars.TOURNAMENT_ENABLED == 'true' || "
-                                    "inputs.target == 'bot-testing-area' || inputs.target == 'tournament-test' || inputs.check_only || inputs.data_check)")
+                                    "inputs.target == 'bot-testing-area' || inputs.target == 'tournament-test' || inputs.check_only || inputs.data_check || inputs.source_check)")
         for step in steps[check + 1:]:
-            if step.get("name") != "Data check":
+            if step.get("name") not in ("Data check", "Source check"):
                 self.assertIn("!inputs.check_only", step["if"])
         self.assertEqual(job["permissions"], {"actions": "read", "contents": "read"})
 
@@ -933,7 +936,7 @@ class CupUnchangedByStep26Test(unittest.TestCase):
         ledger = providers.ProviderLedger(None)
         ledger.add_usd("azure", 0.01)
         self.assertNotIn("usd_days", ledger.data)
-        self.assertEqual(main.PIPELINE_VERSION, "v5.4")
+        self.assertEqual(main.PIPELINE_VERSION, "v5.5")
         self.assertEqual(main.UPDATE_MIN_AGE_DAYS, 7)
         self.assertEqual(main.MIN_DRAFTS, 3)
 
@@ -945,7 +948,7 @@ class CupUnchangedByStep26Test(unittest.TestCase):
 
 
 # sha256 of the Cup workflow file in this repository.
-CUP_WORKFLOW_SHA256 = "9fcf740ddda482449bf96bf1493fa28c693115097ea2a476282a81f54ce2071f"
+CUP_WORKFLOW_SHA256 = "1f27f9370f4e274fb5453f9a1f0c23d55dcb194a77547360fed484ac3ea67e47"
 
 
 if __name__ == "__main__":

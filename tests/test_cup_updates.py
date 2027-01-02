@@ -151,7 +151,7 @@ class SelectionRuleTest(unittest.TestCase):
 
     def test_closing_within_24_hours_only_if_the_calls_left_cover_it(self) -> None:
         worst, posts = main.LLM_CALLS_PER_QUESTION_WORST_CASE, main.METACULUS_REQUESTS_PER_QUESTION
-        self.assertEqual(worst, 17)  # 4 utility + 5 drafts twice + critique + 2 revisions
+        self.assertEqual(worst, 19)  # 6 utility + 5 drafts twice + critique + 2 revisions
         questions = [
             binary(1, age=timedelta(days=20), close_in=timedelta(hours=10)),  # oldest, closes soon
             binary(2, age=timedelta(days=15)),
@@ -361,10 +361,10 @@ class UpdateCommentTest(unittest.TestCase):
     def test_version_line(self) -> None:
         self.assertEqual(
             main.BOT_VERSION,
-            "v5.4 (multi-provider ensemble + critic, own CDF tails, repeated gpt-5-mini drafts, weekly updates, measured weather and price data, news: Tavily + Exa + market APIs)",
+            "v5.5 (multi-provider ensemble + critic, own CDF tails, repeated gpt-5-mini drafts, weekly updates, measured weather and price data, source page, news: Tavily + Exa + follow-up search + market APIs)",
         )
         # The per-question pipeline is unchanged.
-        self.assertEqual(main.PIPELINE_VERSION, "v5.4")
+        self.assertEqual(main.PIPELINE_VERSION, "v5.5")
 
 
 class JobSummaryTest(unittest.TestCase):

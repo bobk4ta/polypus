@@ -126,6 +126,10 @@ class DataRequestRefused(Exception):
     """Raised before a request to a measured-data host that try_charge_data_request did not count."""
 
 
+class PageRequestRefused(Exception):
+    """Raised before a source-page request (source_pages.py) that try_charge_page_request did not count."""
+
+
 class PolymarketRequestRefused(Exception):
     """
     Raised before any request to a polymarket.com host outside GitHub Actions
@@ -421,9 +425,13 @@ class RunGuards:
     - every measured-data request (measured_data.py, step 37: weather and price
       sources) is counted with `try_charge_data_request`: its fixed hosts only,
       `max_data_requests` per run (default 0: off; only
-      the workflows set a cap), 10 per question, or 45 once `widen_data_question` is called
+      the workflows set a cap), 20 per question, or 45 once `widen_data_question` is called
       (the one-request-per-year fallback); any httpx request to one of those hosts
       that was not charged raises DataRequestRefused;
+    - every request for a page a question names (source_pages.py, step 38) is counted
+      with `try_charge_page_request`: `max_page_requests` per run (default 0: off, and the
+      follow-up search with it; only the workflows set a cap), 24 per question; one that
+      was not charged raises PageRequestRefused. Its log lines hold counts only;
     - every LLM call also goes through `providers` (providers.py): exact model
       allowlist, per-provider per-run and per-day caps, pacing, the Azure cost
       cap; and every httpx request is checked by
@@ -450,6 +458,7 @@ class RunGuards:
         max_market_requests_per_question: int | None = None,
         max_data_requests: int = 0,
         max_alphavantage_per_day: int = 0,
+        max_page_requests: int = 0,
     ) -> None:
         # Default: in-memory ledger, default per-run caps (tests; main.py passes one with the ledger file).
         self.providers = providers or ProviderRegistry()
@@ -468,6 +477,10 @@ class RunGuards:
         self.data_requests_sent = 0
         self._data_requests_at_question_start = 0
         self._data_question_wide = False
+        self.max_page_requests = max_page_requests
+        self.page_requests = 0  # charged
+        self.page_requests_sent = 0
+        self._page_requests_at_question_start = 0
         self.max_llm_calls = max_llm_calls
         self.max_metaculus_requests = max_metaculus_requests
         self.max_asknews_calls = max_asknews_calls
@@ -688,12 +701,42 @@ class RunGuards:
         """Second layer: a request to a measured-data host that was not charged is never sent."""
         import measured_data
 
-        if request.url.host not in measured_data.DATA_HOSTS:
-            return
+        if request.url.host not in measured_data.DATA_HOSTS or request.extensions.get("source_page"):
+            return  # a page a question names may be on one of those hosts; _check_page counts it
         if self.data_requests_sent >= self.data_requests:
             self.budget_exceeded = True
             raise DataRequestRefused(f"Refusing a request to {request.url.host}: not charged")
         self.data_requests_sent += 1
+
+    def page_requests_remaining(self) -> int:
+        return self.max_page_requests - self.page_requests
+
+    def start_page_question(self) -> None:
+        self._page_requests_at_question_start = self.page_requests
+
+    def try_charge_page_request(self) -> bool:
+        """Count a source-page request before it is sent; False = don't send it. Logs counts only, never a host."""
+        import source_pages
+
+        log = logging.getLogger(__name__)
+        if self.page_requests >= self.max_page_requests:
+            log.warning(f"Source-page request cap of {self.max_page_requests} per run reached")
+            return False
+        if self.page_requests - self._page_requests_at_question_start >= source_pages.MAX_REQUESTS_PER_QUESTION:
+            log.warning(f"Source-page request cap of {source_pages.MAX_REQUESTS_PER_QUESTION} per question reached")
+            return False
+        self.page_requests += 1
+        log.info(f"Source-page request {self.page_requests}/{self.max_page_requests}")
+        return True
+
+    def _check_page(self, request: Any) -> None:
+        """Second layer: a source-page request that was not charged, or is not a GET, is never sent."""
+        if not request.extensions.get("source_page"):
+            return
+        if request.method != "GET" or self.page_requests_sent >= self.page_requests:
+            self.budget_exceeded = True
+            raise PageRequestRefused("Refusing a source-page request: not a GET, or not charged")
+        self.page_requests_sent += 1
 
     @staticmethod
     def _check_polymarket(request: Any) -> None:
@@ -838,6 +881,7 @@ class RunGuards:
             guards._check_exa(request)
             guards._check_polymarket(request)
             guards._check_data_host(request)
+            guards._check_page(request)
             guards.providers.check_http_request(request)
             return await original_async_send(client, request, *args, **kwargs)
 
@@ -847,6 +891,7 @@ class RunGuards:
             guards._check_exa(request)
             guards._check_polymarket(request)
             guards._check_data_host(request)
+            guards._check_page(request)
             guards.providers.check_http_request(request)
             return original_sync_send(client, request, *args, **kwargs)
 
@@ -863,7 +908,8 @@ class RunGuards:
             f"news requests: {self.news_requests}/{self.max_news_requests}, "
             f"Exa searches: {self.exa_searches}/{self.max_exa_searches}, "
             f"market-API requests: {self.market_requests}/{self.max_market_requests}, "
-            f"measured-data requests: {self.data_requests}/{self.max_data_requests}; "
+            f"measured-data requests: {self.data_requests}/{self.max_data_requests}, "
+            f"source-page requests: {self.page_requests}/{self.max_page_requests}; "
             f"{self.providers.summary()}"
         )
 
